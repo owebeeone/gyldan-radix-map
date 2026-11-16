@@ -7,6 +7,9 @@ fixed segment-pointer references; tests also run on plain, checking and
 shared-pointer stores. See [API](dev-docs/API.md), [design](dev-docs/DESIGN.md),
 [probe comparison](dev-docs/DESIGN_READINESS.md) and [validation](dev-docs/VALIDATION.md).
 
+Future space/time tradeoffs and their proposed journal-replay evaluation are
+recorded in [Optimization and replay](dev-docs/OPTIMIZATION_AND_REPLAY.md).
+
 ```cpp
 #include <gyldan/radix_map/radix_map.h>
 #include <gyldan/store/testing/shared_store.h>

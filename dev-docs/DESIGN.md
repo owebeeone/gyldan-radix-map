@@ -4,6 +4,8 @@ Status: 16 November 2026. Header-only implementation and typed-world tests.
 [Requirements](REQUIREMENTS.md) are authoritative; [API.md](API.md) records
 selected bindings, top-down allocation and transaction-aware emptiness,
 superseding older sketches. [VALIDATION.md](VALIDATION.md) records executed checks.
+[OPTIMIZATION_AND_REPLAY.md](OPTIMIZATION_AND_REPLAY.md) records future
+representation experiments and their proposed evaluation using logical journal replay.
 
 ## Responsibility and boundary
 
