@@ -1,7 +1,8 @@
 # gyldan-radix-map: requirements
 
-Status: 16 November 2026. Requirements, with proposed interfaces. A signature
-marked *proposed* is a starting point, not a decision.
+Status: 16 November 2026. Requirements for the first implementation.
+[API.md](API.md) records selected signatures and implementation decisions;
+[VALIDATION.md](VALIDATION.md) records platform evidence and limits.
 
 ## Purpose
 
@@ -36,7 +37,7 @@ and it is the structure a table from an id to something is built on.
 - **RADIX-4.** A map is reached from its root value: the top node and the
   height. The owner keeps the root. Every operation that changes the map
   returns the new root for the owner to store.
-- **RADIX-5.** A root value says whether its map is empty and gives its
+- **RADIX-5.** A root value, with a transaction view, says whether its map is empty and gives its
   height. Two root values are equal exactly when the top node and the height
   are the same.
 - **RADIX-6.** A root is kept inside an owner's object as a stored root. A
@@ -137,7 +138,11 @@ error of gyldan-base (BASE-61), each with one of its named reasons (BASE-63).
   definition and those four calls. It uses no counts and nothing else that
   only the test store has.
 
-## Interface (proposed)
+## Interface
+
+The selected API is [API.md](API.md). Root::is_empty(view) is logical emptiness;
+Root::is_unallocated() tests the initial null-root state. This keeps retained
+empty nodes and equality by top/height, without adding a count to the root.
 
 Namespace `gyldan::radix_map`. `S` is the store.
 
@@ -151,12 +156,12 @@ class NodeWidth;             // typed number: entries per node, a power of two
 // store::HeldValue: plain data, or S::fixed_ref<T>, or S::ref<T> where S has
 // one. `Value` names the runtime form. A leaf holds it as
 // store::Held<S, Value>. The map defines no concept of its own for it.
-template<class S, DenseKey Key, store::HeldValue<S> Value, NodeWidth Width = NodeWidth::standard()>
+template<class S, DenseKey Key, store::HeldValue<S> Value, class Width = Width64>
 class RadixMap {
 public:
     class Level;             // typed number: none(), leaf(), highest(), above(), below() (RADIX-18)
     class Root;              // top node and height; copies freely
-    class StoredRoot;        // its form inside an object: get(), assign(tx, root); zero-filled is empty (RADIX-6)
+    class StoredRoot;        // load(view), store(tx, root); zero-filled is empty (RADIX-6)
 
     static Root empty() noexcept;
 
@@ -169,7 +174,8 @@ public:
 
 class Root {                 // RADIX-5
 public:
-    bool is_empty() const noexcept;
+    template<class View> bool is_empty(const View&) const;
+    bool is_unallocated() const noexcept;
     Level height() const noexcept;
     friend bool operator==(const Root&, const Root&) noexcept;
 };
@@ -192,25 +198,27 @@ Damaged contents are refused with `base::Damaged` and one of its reasons:
 | `inconsistent` | A node of another level or entry size than its place requires; a stored root whose height and top node disagree |
 | `invalid_value` | A stored root with a height the key type cannot need |
 
-The model test of RADIX-50 is a header among this repository's tests:
+The model test of RADIX-50 is exported in include/gyldan/radix_map/testing/model.h:
 
 ```cpp
-namespace gyldan::radix_map::model_test {
+namespace gyldan::radix_map::testing {
 
 // What the test asks of a world: `World::store`, a store::AllocationStore, and
 // a way to open, publish, abandon and hold a transaction on it, as the plain
 // store of gyldan-store offers one: begin(), publish(transaction&&),
 // abandon(transaction&&) and latest().
-template<class World> concept MapWorld = /* ... */;
-
-template<MapWorld World> class MapAgainstModel;        // a typed test suite over worlds (TEST-2)
+template<store::StoreWorld World> class MapAgainstModel; // typed suite over worlds (TEST-2)
 
 }
 ```
 
 ## Tests required
 
-All on the plain store and the test store.
+All on the plain store and the test store. The owner also selected the
+shared-pointer AllocationStore test binding (SharedStore) for the reusable
+model suite and fixed-reference payload cases. Its runtime ownership is
+heap-only; persistent node/StoredRoot restrictions remain unchanged. See the
+design's shared-pointer binding section for construction/destruction rules.
 
 - Against a model in memory, for random sets and removals over many
   transactions, with every published transaction still reading what it held,

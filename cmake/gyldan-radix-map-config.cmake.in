@@ -1,0 +1,6 @@
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+find_dependency(gyldan-base CONFIG)
+find_dependency(gyldan-store CONFIG)
+include("${CMAKE_CURRENT_LIST_DIR}/gyldan-radix-map-targets.cmake")
+check_required_components(gyldan-radix-map)

@@ -1,9 +1,9 @@
 # gyldan-radix-map design
 
-Status: 16 November 2026. Implementation design; no implementation or runtime
-validation is claimed. [Requirements](REQUIREMENTS.md) are authoritative.
-Exact new API spellings and internal module boundaries are design proposals.
-The default width and retention of emptied nodes are already settled.
+Status: 16 November 2026. Header-only implementation and typed-world tests.
+[Requirements](REQUIREMENTS.md) are authoritative; [API.md](API.md) records
+selected bindings, top-down allocation and transaction-aware emptiness,
+superseding older sketches. [VALIDATION.md](VALIDATION.md) records executed checks.
 
 ## Responsibility and boundary
 
@@ -25,12 +25,12 @@ copying store above this map without a cycle. The other direct consumer is the
 [engine](../../gyldan-engine/dev-docs/REQUIREMENTS.md).
 
 Tests instantiate the identical templates over store's plain and checking
-stores, using GoogleTest. Optional workspace test helpers cannot be required
+stores and the shared-pointer allocation-only binding described below, using
+GoogleTest. Optional workspace test helpers cannot be required
 to build with store and base alone. No
 generations, mapped-space or database implementation is needed to build or
-test this repository. The future implementation agent may change this member's
-headers, tests and build metadata; provider or consumer changes require
-coordination. This design task changes only this member's documentation.
+test this repository. Implementation changes live in this member's headers/tests/build metadata.
+Provider or consumer contract changes require coordination.
 
 ## Contracts
 
@@ -81,7 +81,7 @@ It is freely copyable; the initial empty root has a null reference and
 `Level::none()`. Equality compares exactly top reference and height. A
 zero-filled StoredRoot loads that initial root without a writing initializer.
 `StoredRoot` contains a stored fixed reference and an encoded height. Its
-`get(tx)` and `assign(tx, root)` use the same transaction-aware storage rules
+`load(view)` and `store(tx, root)` use the same transaction-aware storage rules
 as other stored fields. The requirement's parameterless `get()` sketch is
 refined here because reaching stored references must identify the transaction.
 
@@ -106,7 +106,8 @@ The empty root is immutable, but removal of the last entry does not restore
 it: the existing allocated root and its height remain. This implements the
 settled rule that emptied nodes stay. A mutation copying no node and adding
 no level returns a root equal to its input. The meaning of the parameterless
-root emptiness query after complete removal needs the clarification below.
+root emptiness query is resolved by Root::is_empty(view), distinct from the
+structural Root::is_unallocated(). No root count or changed equality is added.
 
 `find` returns `optional<Value>` by value. An absent key is an ordinary result,
 not an exception. Visiting supplies values in ascending numeric key order.
@@ -143,24 +144,73 @@ not a normal allocation-failure path.
 
 ## Representation and modules
 
-All implementation is header-only templates. Proposed cohesive headers are:
+### Shared-pointer test binding and C++ object lifetimes
+
+The owner selected an additional heap-only test binding after inspecting the
+MacBook probe. It is implemented in store's reusable test support as
+`gyldan::store::testing::SharedStore`, under
+`gyldan/store/testing/shared_store.h`. It offers AllocationStore only, with no
+copied-object reference aliases. Radix nodes still use `S::fixed_ref<T>` and
+`S::stored_fixed_ref<T>`: the production generations binding uses segment
+pointers, and this test binding uses shared ownership around real C++ objects.
+The radix algorithm must acquire no dependency on either concrete mechanism.
+
+The runtime fixed reference may carry a shared_ptr control record; stored
+references remain exactly eight big-endian bytes containing an identity.
+Shared ownership, native pointers and control blocks are outside the stored
+node. Loading a stored reference extracts its identity; target resolution
+happens on access. Snapshot directories are immutable, new transactions have
+distinct ownership epochs, and writes are restricted to the creating open
+transaction. Abandoned identities cannot revive old runtime handles.
+
+`SharedObject<T>` in `gyldan/store/testing/shared_object.h` constructs T in
+aligned, zero-filled storage and preserves a typed control-block destructor
+through shared_ptr's aliasing ownership. Its final owner calls destroy_at<T>
+exactly once and releases the control allocation. Constructor failure releases
+storage without destroying an object whose construction never completed.
+Payload construction/cloning in SharedStore uses ObjectLayout<T, S>.
+
+For ordinary heap-only lifetime tests, SharedObject accepts the owner's
+`NoVtableOrVirtualBase<T>` predicate: !is_polymorphic_v<T> &&
+is_standard_layout_v<T>. Nontrivial, nonthrowing destructors are allowed there.
+**This does not relax persistent node admissibility.** Every node, leaf slot
+schema and StoredRoot used through a store must still meet base StoreObject:
+standard layout, trivially destructible and address-free as declared by its
+author. Constructors are already permitted. Actual shared_ptr instances and
+heap-only resource-owning test objects never become persistent payloads.
+
+The provider retains allocations for the store lifetime; runtime owners/leases
+can pin an allocation longer. Store/view lifetime preconditions still apply
+to access. There are no ownership cycles between allocation records and
+transaction directories. This is a correctness binding, not a performance or
+automatic-reclamation model for segment storage.
+
+Provider allocation conformance already runs on the shared world in store.
+The radix model suite runs on it, with fixed-reference
+and null payload cases, alongside the plain/checking worlds. A helper-only
+lifetime test uses a nontrivial destructor to verify last-owner destruction;
+compile-time checks keep that type out of persistent payloads. See VALIDATION.md
+for the actual radix model runs.
+
+All implementation is header-only templates. Implemented headers are:
 
 | Module | Responsibility |
 | --- | --- |
-| `key_traits.h` | Base DenseKey/access use, width, level and typed digit operations. |
-| `value_storage.h` | Internal use of store Held/assignment for plain and reference values. |
-| `nodes.h` | Node schemas, level/entry-size metadata, creation stamps and presence bitmap. |
-| `root.h` | Runtime and stored roots, validation and lifetime documentation. |
-| `read.h` | Nonallocating find and bounded-stack ordered traversal. |
-| `mutate.h` | Path preparation, deterministic allocation and no-fail installation. |
-| `radix_map.h` | Public type and forwarding operations. |
+| types.h | DenseKey, typed width policies, levels and named use errors. |
+| detail/nodes.h | Canonical headers, branch/leaf schemas and lawful object layouts. |
+| radix_map.h | Runtime/stored roots, bounded reads, traversal and top-down mutation. |
+| testing/model.h | Exported GoogleTest model suite over StoreWorld. |
+| testing/inspect.h | Optional path/node access for cost/corruption tests. |
 
 Every node stores its creating transaction number, level and entry size. A
 branch additionally stores `W` stored fixed child references; a leaf stores a
 `W`-bit presence bitmap and `W` held-value slots. On every node opening verify
 its kind, level and entry size against the expected position/schema before
 indexing. Stored roots validate maximum height and top/height agreement. Branch versus leaf is established by the
-remaining level and distinct provider object-type tags. There are no parent
+remaining level and distinct canonical header kind words. Both complete schemas
+use the provider tag "radix". One bounded allocation access checks header,
+extent and alignment before interpreting the node body, without the probe's
+separate prefix read. There are no parent
 pointers, linked leaves, embedded root owners or node-local locks.
 
 Each allocation starts zero-filled. Constructors do not hide stores to
@@ -186,56 +236,36 @@ ends the lookup as absent; otherwise traversal reaches one leaf, tests its
 presence bit and loads the value. No stored key comparison, heap allocation,
 text construction or database-sized registry search occurs.
 
-Visitation performs depth-first traversal of child digits from lowest to
-highest, then visits present leaf digits in the same order. A fixed-capacity
-stack bounded by the key type's maximum height holds parent references,
-levels and next digits. It skips null children and absent leaf slots. It does
+Visitation retains the probe's depth-first recursion over child digits from
+lowest to highest, then present leaf digits in the same order. Stack depth is
+bounded by the key type's maximum height. It skips null children and absent leaf slots. It does
 not allocate an array sized by the largest key or by the number of entries.
 The reconstructed key is checked against a partial top digit's legal range.
 
-### Set: prepare, allocate, install
+### Set: top-down copying, prepared installation
 
-A set is split so a failed creation leaves all map entries and the caller's
-working root unchanged, including nodes modified by earlier successful
-operations in this same transaction:
+The implementation retains the MacBook probe's allocation sequence: grow the
+old-root spine first, then copy/allocate the selected path top-down. Fresh
+nodes remain unreachable from the working root. Existing own nodes acquire
+write authority before descending. Reference-bearing nodes are cloned through
+held-field load/assignment, and every new node receives the writer's number.
 
-1. Validate root/key/value and walk the complete existing path. Record, in
-   bounded stack storage, which nodes already belong to this transaction,
-   which need copies, and which are missing. Validate the references and
-   acquire prepared write authority for every existing own node to be changed.
-2. Determine the target height. Allocate all missing nodes and copies in a
-   fixed, documented order: leaf to root along the changed path, then any
-   additional new spine nodes required to attach the old root. Initialize
-   fresh objects completely while they are unreachable from the working root.
-   Copy old child/value fields through the store's semantic held-field operations. Every new
-   node is stamped with the current transaction number.
-3. Prepare all remaining edge and value assignments, including assignments
-   into newly allocated holders. No reachable own-transaction node has changed
-   yet. If any allocation, validation or preparation fails, discard the private
-   plan and propagate the failure. Unreachable allocation bytes may remain
-   until transaction abandonment; the map has no reclamation responsibility.
-4. Perform the prepared, allocation-free, nonthrowing installation from leaf
-   to root, updating only the selected value/bit and edges that changed.
-   Return the new root. The caller installs it as its sole working root.
+At the leaf, prepare both the value and presence-word assignments before
+installing either. While unwinding, prepare/install changed child links. If a
+child identity changed, that subtree is new and remains unreachable until its
+first reachable own parent is linked. Once that link is installed, all higher
+child identities are unchanged, so no more fallible installation is needed.
+An owned leaf edited directly returns the same identity all the way up.
 
-Height extension preserves the old root under the all-zero prefix in the new
-spine; the new key follows its own digit path. Common prefixes are represented
-once. Empty maps allocate only the path needed for the first key, not all
-possible children. This plan must deduplicate any common old/new spine node
-before allocation.
+Thus failures preserve the working map even after earlier edits in the same
+writer. Unreachable private allocations may remain until abandonment. This
+requires valid roots and provider prepared-write guarantees, not a generic
+savepoint manager. See API.md for the selected proof and acceptance tests.
 
-If an existing node's stamp equals the current transaction number, later
-successful operations update that node in place. If it belongs to an earlier
-transaction, copy it exactly once before modification. Thus changing several
-entries under one branch copies that branch once for the whole transaction.
-The stamp is only an ownership optimization; it never substitutes for the
-transaction's read visibility or access validation.
-
-Setting the same encoded value may still perform the normal set operation;
-no equality API or application-level no-op elimination is required here.
-The object table already avoids calling set a second time when an object's
-copy is owned by the transaction. An optional equal-value shortcut must not
-become a requirement or change deterministic allocation behavior unnoticed.
+This deliberately supersedes the earlier leaf-to-root allocation proposal;
+RADIX-32 requires a deterministic order, not that particular order. Common
+old-root prefixes are still allocated once and empty maps allocate only the
+path required by the first key. No equal-value no-op shortcut is required.
 
 ### Remove
 
@@ -291,7 +321,7 @@ requires the integrating owner to treat it as a layout change.
 ## Acceptance and requirement coverage
 
 The exported model test is a GoogleTest typed suite over worlds and runs with
-both the plain and checking store. A minimal allocation-only world supplies
+plain, checking and SharedStore worlds. A minimal allocation-only world supplies
 only begin/publish/abandon/latest beyond AllocationStore. Counters and corruption
 fixtures remain separate local tests. A small
 ordered in-memory model is the oracle; it is not the implementation under
@@ -302,7 +332,7 @@ later changes. A narrow key type makes exhaustive height-boundary tests cheap.
 | --- | --- | --- |
 | RADIX-1, RADIX-2 | Compile an allocation-only binding with no copied-reference types; build/test with store and base alone. |
 | RADIX-3, RADIX-4 | Transaction on object operations; caller-owned roots; persist/reload roots, root installation and abandonment without a hidden registry. |
-| RADIX-5, RADIX-6 | Root top/height equality and zero-filled StoredRoot; clarify logical emptiness after removal before claiming that subcase. |
+| RADIX-5, RADIX-6 | Root top/height equality, zero-filled StoredRoot and transaction-aware logical emptiness after final removal. |
 | RADIX-7 | Known node/root metadata and presence words have big-endian bytes; plain payload bytes are preserved. |
 | RADIX-10, RADIX-17, RADIX-18 | Base typed-number/access only; zero, each width-power boundary and maximum key; least required height; invalid levels have named errors. |
 | RADIX-11, RADIX-14, RADIX-15 | All-zero plain and null-reference payloads distinct from absent; fixed refs everywhere, copied refs on capable stores; runtime round-trips and over-alignment rejection. |
@@ -352,12 +382,13 @@ documentation pass.
    reuse across rollover, then publication sealing under the settled contract.
 
 Completion means every first-build requirement in the coverage table passes
-on both supplied store bindings, stored-node schemas are checked, the consumer
+on the plain/checking bindings and the allocation-only shared world where
+applicable, stored-node schemas are checked, the consumer
 can use fixed-reference payloads, and there is no unresolved ambiguity about
 copy counts, root ownership or allocation failure. This repository has no
 deferred feature requirement; compaction and reclamation remain outside scope.
 
-## Integration checks and remaining clarification
+## Integration checks and selected emptiness semantics
 
 Shared [cost checks](../../dev-docs/DESIGN_RATIONALE.md#cost-and-verification)
 and [deterministic replay rationale](../../dev-docs/DESIGN_RATIONALE.md#deterministic-working-copies)
@@ -370,18 +401,13 @@ rollover, changes it again without a second leaf copy, then separately publishes
 and abandons/reuses the allocation range. This is an acceptance check under the
 settled contract, not a dependency change or unresolved sealing conflict.
 
-**Root emptiness needs requirement-owner clarification.** RADIX-5 says the root
-reports whether its map is empty. The root contains only top and height;
-removal retains emptied nodes, and RADIX-25 returns an equal root when an
-own-transaction removal copies no node and adds no level. A parameterless query
-on that unchanged value cannot distinguish one present entry from the same map
-after its last entry was removed without traversing transaction-dependent nodes.
-Calling an allocated-but-entryless map nonempty would silently weaken RADIX-5.
+**Root emptiness is transaction-aware in the implementation.**
+Root::is_unallocated() keeps the probe's null-top meaning. Root::is_empty(view)
+checks logical absence by traversing retained nodes. A last-entry removal can
+therefore return an equal root yet change the answer for the current writer,
+while an older published view remains unchanged. The root still stores only
+top and height. This resolves RADIX-5 without compaction or another root field.
 
-The owner must settle whether this query means the initial null-root state or
-logical absence of entries, and, for the latter, the required transaction-aware
-contract. The decision affects root-query API/acceptance, not the settled
-retained-node removal algorithm. Include last-entry removal on an already owned
-path in its acceptance case. This ambiguity blocks claiming complete RADIX-5
-coverage; other operations and provider integration can proceed. No extra root
-field, provider feature or changed equality rule is authorized here.
+The remaining external-provider acceptance is segment rollover/publication
+integration when generations is implemented. The exported world suite is
+ready for that adapter; this package does not import generations to simulate it.

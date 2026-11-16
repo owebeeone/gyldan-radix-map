@@ -1,0 +1,371 @@
+#pragma once
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <optional>
+#include <type_traits>
+#include <utility>
+#include <gyldan/store/concepts.h>
+#include <gyldan/radix_map/detail/nodes.h>
+
+namespace gyldan::radix_map {
+namespace testing { template<class Map> struct Inspect; }
+
+template<store::AllocationStore S, DenseKey Key, store::HeldValue<S> Value, class Width = Width64>
+class RadixMap {
+    template<class> friend struct testing::Inspect;
+    using Representation = typename Key::representation;
+    static constexpr auto width_value = base::NumberAccess::raw(Width::value);
+    static_assert(width_value >= 2 && std::has_single_bit(width_value));
+    static_assert(width_value <= std::numeric_limits<std::size_t>::max() / sizeof(store::Held<S, Value>));
+    static_assert(width_value <= std::numeric_limits<std::size_t>::max() / sizeof(typename S::template stored_fixed_ref<std::byte>));
+    static_assert(std::numeric_limits<Representation>::digits <= std::numeric_limits<std::uint64_t>::digits);
+    static constexpr std::size_t fanout = static_cast<std::size_t>(width_value);
+    static constexpr unsigned digit_bits = static_cast<unsigned>(std::countr_zero(width_value));
+    static constexpr unsigned key_bits = static_cast<unsigned>(std::numeric_limits<Representation>::digits);
+    using Branch = detail::Branch<S, Width>;
+    using Leaf = detail::Leaf<S, Value, Width>;
+    using NodeRef = typename S::template fixed_ref<std::byte>;
+    using Tx = typename S::transaction;
+public:
+    using Level = MapLevel<Key, Width>;
+    class StoredRoot;
+    class Root {
+        friend class RadixMap;
+        friend class StoredRoot;
+        NodeRef node_{};
+        Level height_ = Level::none();
+        Root(NodeRef node, Level height) noexcept : node_(std::move(node)), height_(height) {}
+    public:
+        Root() noexcept = default;
+        bool is_unallocated() const noexcept { return node_.is_null(); }
+        template<class View> bool is_empty(const View& view) const { return RadixMap::is_empty(view, *this); }
+        Level height() const noexcept { return height_; }
+        friend bool operator==(const Root& left, const Root& right) noexcept {
+            return left.node_ == right.node_ && left.height_ == right.height_;
+        }
+    };
+    class StoredRoot {
+        friend struct store::LayoutAccess;
+        typename S::template stored_fixed_ref<std::byte> node_{};
+        detail::Word height_{};
+        void clone_word(const StoredRoot& source) noexcept {
+            store::LayoutAccess::clone_field(node_, source.node_);
+            height_ = source.height_;
+        }
+    public:
+        StoredRoot() noexcept = default;
+        StoredRoot(const StoredRoot&) = delete;
+        StoredRoot& operator=(const StoredRoot&) = delete;
+        template<class View> Root load(const View& view) const {
+            const auto height = height_.value();
+            if (height > base::NumberAccess::raw(Level::highest())) {
+                throw base::Damaged(base::Damage::invalid_value);
+            }
+            Root root(node_.load(view), base::NumberAccess::make<Level>(height));
+            validate_root(root);
+            if (!root.is_unallocated()) {
+                if (root.height_.is_leaf()) {
+                    static_cast<void>(open<Leaf>(view, root.node_, root.height_));
+                } else {
+                    static_cast<void>(open<Branch>(view, root.node_, root.height_));
+                }
+            }
+            return root;
+        }
+        void store(Tx& tx, const Root& root) {
+            validate_root(root);
+            // Validation/target admission precede either stored-word change.
+            if (!root.is_unallocated()) {
+                if (root.height_.is_leaf()) {
+                    static_cast<void>(open<Leaf>(tx, root.node_, root.height_));
+                } else {
+                    static_cast<void>(open<Branch>(tx, root.node_, root.height_));
+                }
+            }
+            node_.store(tx, root.node_);
+            height_ = base::NumberAccess::raw(root.height_);
+        }
+    };
+    struct Removed { Root root; Removal removal; };
+    static Root empty() noexcept { return {}; }
+
+    template<class View> static std::optional<Value> find(const View& view, const Root& root, Key key) {
+        static_cast<void>(view.number());
+        validate_root(root);
+        const auto index = index_of(key);
+        if (!holds(root.height_, index)) {
+            if (!root.is_unallocated()) {
+                if (root.height_.is_leaf()) {
+                    static_cast<void>(open<Leaf>(view, root.node_, root.height_));
+                } else {
+                    static_cast<void>(open<Branch>(view, root.node_, root.height_));
+                }
+            }
+            return std::nullopt;
+        }
+        NodeRef at = root.node_;
+        Level level = root.height_;
+        while (!level.is_leaf()) {
+            const auto* node = open<Branch>(view, at, level);
+            at = node->children[digit(level, index)].load(view);
+            if (at.is_null()) {
+                return std::nullopt;
+            }
+            level = level.below();
+        }
+        const auto* leaf = open<Leaf>(view, at, level);
+        const auto slot = digit(level, index);
+        if (!present(*leaf, slot)) {
+            return std::nullopt;
+        }
+        if constexpr (store::RuntimeReferenceFamily<Value>::value) {
+            return store::read_held<S, Value>(view, leaf->entries[slot]);
+        } else {
+            return std::optional<Value>(std::in_place, detail::PlainCopy<Value>{leaf->entries[slot]});
+        }
+    }
+    template<class View, class Visit> static void for_each(const View& view, const Root& root, Visit&& visit) {
+        static_cast<void>(view.number());
+        validate_root(root);
+        if (!root.is_unallocated()) {
+            visit_node(view, root.node_, root.height_, 0, visit);
+        }
+    }
+    template<class View> static bool is_empty(const View& view, const Root& root) {
+        static_cast<void>(view.number());
+        validate_root(root);
+        return root.is_unallocated() || !has_entry(view, root.node_, root.height_);
+    }
+    static Root set(Tx& tx, const Root& root, Key key, const Value& value) {
+        validate_root(root);
+        const auto index = index_of(key);
+        Root grown = grow(tx, root, index);
+        auto put = [&](const store::WriteLease<Leaf, S>& lease, const Leaf& leaf, std::size_t slot) {
+            const auto word_index = slot / bitmap_bits;
+            detail::Word bitmap(leaf.present[word_index].value() | bit(slot));
+            auto entry = lease.slot(&Leaf::entries).element(store::ElementIndex::of(slot)).prepare(value);
+            auto presence = lease.slot(&Leaf::present).element(store::ElementIndex::of(word_index)).prepare(bitmap);
+            std::move(entry).install();
+            std::move(presence).install();
+        };
+        return Root(update(tx, grown.node_, grown.height_, index, put), grown.height_);
+    }
+    static Removed remove(Tx& tx, const Root& root, Key key) {
+        if (!find(tx, root, key)) {
+            return {root, Removal::absent};
+        }
+        auto clear = [&](const store::WriteLease<Leaf, S>& lease, const Leaf& leaf, std::size_t slot) {
+            const auto word_index = slot / bitmap_bits;
+            detail::Word bitmap(leaf.present[word_index].value() & ~bit(slot));
+            const Value zero = zero_value();
+            auto entry = lease.slot(&Leaf::entries).element(store::ElementIndex::of(slot)).prepare(zero);
+            auto presence = lease.slot(&Leaf::present).element(store::ElementIndex::of(word_index)).prepare(bitmap);
+            std::move(entry).install();
+            std::move(presence).install();
+        };
+        return {Root(update(tx, root.node_, root.height_, index_of(key), clear), root.height_), Removal::removed};
+    }
+
+private:
+    static const NodeRef& node_of(const Root& root) noexcept { return root.node_; }
+    static Root root_from(NodeRef node, Level height) noexcept { return Root(std::move(node), height); }
+    static constexpr std::size_t bitmap_bits = std::numeric_limits<std::uint64_t>::digits;
+    static constexpr std::uint64_t index_of(Key key) noexcept { return base::NumberAccess::raw(key); }
+    static Key key_of(std::uint64_t index) noexcept { return base::NumberAccess::make<Key>(static_cast<Representation>(index)); }
+    static constexpr unsigned shift(Level level) noexcept {
+        return static_cast<unsigned>((base::NumberAccess::raw(level) - 1) * digit_bits);
+    }
+    static constexpr std::size_t digit(Level level, std::uint64_t index) noexcept {
+        return static_cast<std::size_t>((index >> shift(level)) & (width_value - 1));
+    }
+    static constexpr bool holds(Level height, std::uint64_t index) noexcept {
+        if (height.is_none()) {
+            return false;
+        }
+        const auto used = base::NumberAccess::raw(height) * digit_bits;
+        return used >= key_bits || (index >> static_cast<unsigned>(used)) == 0;
+    }
+    static constexpr std::uint64_t bit(std::size_t slot) noexcept { return std::uint64_t{1} << (slot % bitmap_bits); }
+    static bool present(const Leaf& leaf, std::size_t slot) noexcept { return (leaf.present[slot / bitmap_bits].value() & bit(slot)) != 0; }
+    static Value zero_value() {
+        if constexpr (store::RuntimeReferenceFamily<Value>::value) {
+            return Value::null();
+        } else {
+            return std::bit_cast<Value>(std::array<std::byte, sizeof(Value)>{});
+        }
+    }
+    static void validate_root(const Root& root) {
+        if (root.height_ > Level::highest()) {
+            throw base::Damaged(base::Damage::invalid_value);
+        }
+        if (root.node_.is_null() != root.height_.is_none()) {
+            throw base::Damaged(base::Damage::inconsistent);
+        }
+    }
+    template<class Node, class View> static const Node* open(const View& view, const NodeRef& at, Level level) {
+        const auto bytes = at.read_bytes(view);
+        if (bytes.size() < sizeof(detail::Header)) {
+            throw base::Damaged(base::Damage::cut_short);
+        }
+        detail::Header header;
+        std::memcpy(&header, bytes.data(), sizeof(header));
+        const auto kind = header.kind.value();
+        if (kind != static_cast<std::uint64_t>(detail::Kind::leaf) && kind != static_cast<std::uint64_t>(detail::Kind::branch)) {
+            throw base::Damaged(base::Damage::unknown_kind);
+        }
+        constexpr auto expected = std::same_as<Node, Leaf> ? detail::Kind::leaf : detail::Kind::branch;
+        if (kind != static_cast<std::uint64_t>(expected) || header.level.value() != base::NumberAccess::raw(level) ||
+            header.entry_size.value() != base::NumberAccess::raw(Node::entry_size)) {
+            throw base::Damaged(base::Damage::inconsistent);
+        }
+        if (header.created.value() == base::NumberAccess::raw(store::TransactionNumber::initial()) ||
+            header.created.value() > base::NumberAccess::raw(view.number())) {
+            throw base::Damaged(base::Damage::invalid_value);
+        }
+        if (bytes.size() != sizeof(Node) || reinterpret_cast<std::uintptr_t>(bytes.data()) % alignof(Node) != 0) {
+            throw base::Damaged(base::Damage::inconsistent);
+        }
+        // Map factories establish the real Node/subobject lifetimes. The
+        // provider admits one bounded allocation; format validation precedes
+        // interpreting its body. No unchecked header-prefix read is needed.
+        const Node* node = std::launder(reinterpret_cast<const Node*>(bytes.data()));
+        if constexpr (std::same_as<Node, Leaf> && fanout % bitmap_bits != 0) {
+            constexpr auto mask = (std::uint64_t{1} << (fanout % bitmap_bits)) - 1;
+            if ((node->present[Leaf::bitmap_words - 1].value() & ~mask) != 0) {
+                throw base::Damaged(base::Damage::invalid_value);
+            }
+        }
+        return node;
+    }
+    template<class Node> static auto fresh(Tx& tx, Level level) {
+        using Ref = typename S::template fixed_ref<Node>;
+        return Ref::create(tx, [&](Node& node) {
+            constexpr auto kind = std::same_as<Node, Leaf> ? detail::Kind::leaf : detail::Kind::branch;
+            node.header.stamp(kind, level, Node::entry_size, tx.number());
+        });
+    }
+    template<class Node> static auto writable(Tx& tx, const NodeRef& at, Level level) {
+        using Ref = typename S::template fixed_ref<Node>;
+        if (at.is_null()) {
+            return fresh<Node>(tx, level);
+        }
+        const Node* source = open<Node>(tx, at, level);
+        if (source->header.created.value() == base::NumberAccess::raw(tx.number())) {
+            const Ref ref = at.template as<Node>();
+            return store::Created<Ref, Node, S>{ref, ref.write(tx)};
+        }
+        auto copy = fresh<Node>(tx, level);
+        if constexpr (std::same_as<Node, Branch>) {
+            for (std::size_t slot = 0; slot < fanout; ++slot) {
+                copy.object.slot(&Branch::children).element(store::ElementIndex::of(slot)).store(source->children[slot].load(tx));
+            }
+        } else {
+            for (std::size_t slot = 0; slot < fanout; ++slot) {
+                if (present(*source, slot)) {
+                    copy.object.slot(&Leaf::entries).element(store::ElementIndex::of(slot)).store(
+                        store::read_held<S, Value>(tx, source->entries[slot]));
+                }
+            }
+            for (std::size_t word = 0; word < Leaf::bitmap_words; ++word) {
+                copy.object.slot(&Leaf::present).element(store::ElementIndex::of(word)).store(source->present[word]);
+            }
+        }
+        return copy;
+    }
+    template<class Change> static NodeRef update(Tx& tx, const NodeRef& at, Level level, std::uint64_t index, Change& change) {
+        const auto slot = digit(level, index);
+        if (level.is_leaf()) {
+            auto leaf = writable<Leaf>(tx, at, level);
+            std::invoke(change, leaf.object, *leaf.ref.read(tx), slot);
+            return leaf.ref.template as<std::byte>();
+        }
+        auto branch = writable<Branch>(tx, at, level);
+        const NodeRef child = branch.ref.read(tx)->children[slot].load(tx);
+        const NodeRef updated = update(tx, child, level.below(), index, change);
+        if (updated != child) {
+            // If this can change a reachable own node, everything below it was
+            // newly allocated and remains unreachable until this one link.
+            auto link = branch.object.slot(&Branch::children).element(store::ElementIndex::of(slot)).prepare(updated);
+            std::move(link).install();
+        }
+        return branch.ref.template as<std::byte>();
+    }
+    static Root grow(Tx& tx, const Root& root, std::uint64_t index) {
+        if (root.is_unallocated()) {
+            Level height = Level::leaf();
+            while (!holds(height, index)) {
+                height = height.above();
+            }
+            return Root(NodeRef::null(), height); // private preparation state
+        }
+        Root grown = root;
+        while (!holds(grown.height_, index)) {
+            const Level above = grown.height_.above();
+            auto node = fresh<Branch>(tx, above);
+            node.object.slot(&Branch::children).element(store::ElementIndex::of(0)).store(grown.node_);
+            grown = Root(node.ref.template as<std::byte>(), above);
+        }
+        return grown;
+    }
+    static std::size_t legal_digits(Level level) noexcept {
+        const auto remaining = key_bits - shift(level);
+        return remaining >= digit_bits ? fanout : static_cast<std::size_t>(std::uint64_t{1} << remaining);
+    }
+    template<class View, class Visit> static void visit_node(const View& view, const NodeRef& at, Level level,
+        std::uint64_t prefix, Visit& visit) {
+        if (level.is_leaf()) {
+            const Leaf* leaf = open<Leaf>(view, at, level);
+            for (std::size_t slot = 0; slot < fanout; ++slot) {
+                if (present(*leaf, slot)) {
+                    if (slot >= legal_digits(level)) {
+                        throw base::Damaged(base::Damage::invalid_value);
+                    }
+                    std::invoke(visit, key_of(prefix | slot), store::read_held<S, Value>(view, leaf->entries[slot]));
+                }
+            }
+            return;
+        }
+        const Branch* node = open<Branch>(view, at, level);
+        for (std::size_t slot = 0; slot < fanout; ++slot) {
+            const NodeRef child = node->children[slot].load(view);
+            if (!child.is_null()) {
+                if (slot >= legal_digits(level)) {
+                    throw base::Damaged(base::Damage::invalid_value);
+                }
+                visit_node(view, child, level.below(), prefix | (static_cast<std::uint64_t>(slot) << shift(level)), visit);
+            }
+        }
+    }
+    template<class View> static bool has_entry(const View& view, const NodeRef& at, Level level) {
+        if (level.is_leaf()) {
+            const Leaf* leaf = open<Leaf>(view, at, level);
+            for (std::size_t slot = 0; slot < fanout; ++slot) {
+                if (present(*leaf, slot)) {
+                    if (slot >= legal_digits(level)) {
+                        throw base::Damaged(base::Damage::invalid_value);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        const Branch* node = open<Branch>(view, at, level);
+        for (std::size_t slot = 0; slot < fanout; ++slot) {
+            const NodeRef child = node->children[slot].load(view);
+            if (!child.is_null()) {
+                if (slot >= legal_digits(level)) {
+                    throw base::Damaged(base::Damage::invalid_value);
+                }
+                if (has_entry(view, child, level.below())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+};
+} // namespace gyldan::radix_map
