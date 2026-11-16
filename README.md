@@ -65,7 +65,7 @@ Levels derive from key representation and width; 64-way 64-bit keys need at
 most eleven levels. Find performs at most one bounded allocation read per level without
 allocating or comparing stored keys. Ordered traversal uses bounded recursion.
 
-The MacBook probe's top-down path copying and old-root growth order are retained.
+The macOS probe's top-down path copying and old-root growth order are retained.
 Leaf value/presence changes use prepared writes; copied/missing paths remain
 unreachable until linked. Allocation or preparation failure leaves the working
 map unchanged, although unreachable private allocations can remain until
@@ -91,7 +91,7 @@ pinned GoogleTest fetching for development.
 cmake --preset debug -DGYLDAN_DEPENDENCY_ROOT=..
 cmake --build --preset debug
 ctest --preset debug
-gyldan-gci --repo gyldan-radix-map --dependency gyldan-base=gyldan-base --dependency gyldan-store=gyldan-store --dependency gyldan-testing=gyldan-testing --platforms rpi,win-x86,win-x86-magenta,macos-arm,macos-x86,wsl-gcc,wsl-clang --parallel
+gyldan-gci --repo gyldan-radix-map --dependency gyldan-base=gyldan-base --dependency gyldan-store=gyldan-store --dependency gyldan-testing=gyldan-testing --platforms rpi,win11-x64-ntfs,win10-x64-ntfs,macos-arm,macos-x86,wsl-gcc,wsl-clang --parallel
 ```
 
 The exported GoogleTest `testing/model.h` suite runs through StoreWorld's four

@@ -1,7 +1,7 @@
 # Radix-map design readiness
 
 16 November 2026. Inspection of this member's REQUIREMENTS/DESIGN, implemented
-base/store headers and the MacBook scratch implementation. This records the pre-implementation assessment and probe comparison.
+base/store headers and the macOS scratch implementation. This records the pre-implementation assessment and probe comparison.
 Implementation now exists; API.md records selected decisions and VALIDATION.md
 records actual runs. The historical questions below are retained as rationale.
 
@@ -71,11 +71,11 @@ a fixed-reference payload. Run it against both providers through GCI, then
 implement the full typed-world model suite. The structure is close to ready;
 the remaining work is a precise contract and binding proof, not a new algorithm.
 
-## MacBook probe comparison
+## macOS probe comparison
 
-The owner corrected the host to zt-macbook. Reviewed read-only over SSH:
+Reviewed the macOS reference read-only over SSH:
 
-`/Volumes/projects/limbo/gyldan-wz/gyldan-radix-map/scratch/probe-src/`
+`gyldan-radix-map/scratch/probe-src/`
 
 - `prop8/mapped/include/gyld8/mapped/radix_map.h` (491 lines).
 - `prop8/tests/test_radix_map.cpp` (test source).

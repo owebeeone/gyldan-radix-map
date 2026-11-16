@@ -149,7 +149,7 @@ not a normal allocation-failure path.
 ### Shared-pointer test binding and C++ object lifetimes
 
 The owner selected an additional heap-only test binding after inspecting the
-MacBook probe. It is implemented in store's reusable test support as
+macOS probe. It is implemented in store's reusable test support as
 `gyldan::store::testing::SharedStore`, under
 `gyldan/store/testing/shared_store.h`. It offers AllocationStore only, with no
 copied-object reference aliases. Radix nodes still use `S::fixed_ref<T>` and
@@ -246,7 +246,7 @@ The reconstructed key is checked against a partial top digit's legal range.
 
 ### Set: top-down copying, prepared installation
 
-The implementation retains the MacBook probe's allocation sequence: grow the
+The implementation retains the macOS probe's allocation sequence: grow the
 old-root spine first, then copy/allocate the selected path top-down. Fresh
 nodes remain unreachable from the working root. Existing own nodes acquire
 write authority before descending. Reference-bearing nodes are cloned through

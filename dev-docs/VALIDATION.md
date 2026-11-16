@@ -1,7 +1,7 @@
 # Radix-map implementation validation
 
 16 November 2026. The header-only implementation retains the inspected
-MacBook probe's radix traversal, top-down copying/growth and retained nodes.
+macOS probe's radix traversal, top-down copying/growth and retained nodes.
 It uses current base/store APIs, with selected differences in [API.md](API.md).
 The scratch tree was not mirrored or used as a build destination.
 
@@ -15,14 +15,14 @@ run all 44; GCC runs 43 and explicitly skips one compiler capability check.
 | Target | Actual compiler/architecture | Result in each configuration |
 | --- | --- | --- |
 | rpi | GCC 14.2.0, native ARM64 Debian | 43 passed, 1 capability skip |
-| win-x86 | MSVC 19.44.35228.0, Windows x64/Dabeest | 44 passed |
-| win-x86-magenta | MSVC 19.33.31630.0, Windows x64/Magenta | 44 passed |
+| win11-x64-ntfs | MSVC 19.44.35228.0, Windows 11 x64 | 44 passed |
+| win10-x64-ntfs | MSVC 19.33.31630.0, Windows 10 x64 | 44 passed |
 | macos-arm | Apple Clang 21.0.0.21000099, native ARM64 | 44 passed |
 | macos-x86 | Same Apple Clang, x86_64 under Rosetta | 44 passed |
 | wsl-gcc | GCC 14.3.0, WSL x86_64 | 43 passed, 1 capability skip |
 | wsl-clang | Clang 18.1.8, WSL x86_64 | 44 passed |
 
-The win-x86 aliases select x64, not 32-bit Windows. Rosetta is not a separate
+The win11-x64-ntfs aliases select x64, not 32-bit Windows. Rosetta is not a separate
 physical Intel Mac. Controller evidence:
 `~/.gci/runs/20261116-235220-0o7_56kt/summary.json` and per-platform logs.
 Combined source manifest:

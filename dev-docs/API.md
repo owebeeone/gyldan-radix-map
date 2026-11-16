@@ -1,7 +1,7 @@
 # Implemented radix-map API
 
 16 November 2026. These signatures and decisions supersede earlier proposed
-spellings and mutation-order sketches. They retain the MacBook probe's core
+spellings and mutation-order sketches. They retain the macOS probe's core
 algorithm while binding it to the implemented base/store contract.
 
 Namespace gyldan::radix_map, target gyldan::radix_map, C++23, header-only.
