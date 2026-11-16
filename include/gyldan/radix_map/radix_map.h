@@ -8,11 +8,18 @@
 #include <optional>
 #include <type_traits>
 #include <utility>
+#include <map>
+#include <tuple>
+#include <vector>
 #include <gyldan/store/concepts.h>
 #include <gyldan/radix_map/detail/nodes.h>
 
 namespace gyldan::radix_map {
 namespace testing { template<class Map> struct Inspect; }
+template<class Ref> struct LeafLocation {
+    Ref leaf;
+    store::ElementIndex slot;
+};
 
 template<store::AllocationStore S, DenseKey Key, store::HeldValue<S> Value, class Width = Width64>
 class RadixMap {
@@ -33,6 +40,7 @@ class RadixMap {
 public:
     using Level = MapLevel<Key, Width>;
     class StoredRoot;
+    using Location = LeafLocation<NodeRef>;
     class Root {
         friend class RadixMap;
         friend class StoredRoot;
@@ -89,9 +97,174 @@ public:
             node_.store(tx, root.node_);
             height_ = base::NumberAccess::raw(root.height_);
         }
+        static auto prepare(Tx& tx, store::FieldSlot<S, StoredRoot> holder, const Root& root) {
+            validate_root(root);
+            if (!root.is_unallocated()) {
+                if (root.height_.is_leaf()) {
+                    static_cast<void>(open<Leaf>(tx, root.node_, root.height_));
+                } else {
+                    static_cast<void>(open<Branch>(tx, root.node_, root.height_));
+                }
+            }
+            return std::tuple{holder.member(&StoredRoot::node_).prepare(root.node_),
+                holder.member(&StoredRoot::height_).prepare(detail::Word(base::NumberAccess::raw(root.height_)))};
+        }
+    };
+    // An operation-local preparation overlay. Existing owned nodes are never
+    // changed until commit. Published nodes are copied once, and new paths are
+    // shared by all changes in this batch. Aborting preparation leaves only
+    // unreachable allocations. The writer must remain unchanged and open
+    // between preparation and commit, as for Store prepared field tokens.
+    class Batch {
+        using BranchRef = typename S::template fixed_ref<Branch>;
+        using LeafRef = typename S::template fixed_ref<Leaf>;
+        struct BranchPlan {
+            store::Created<BranchRef, Branch, S> node;
+            std::array<NodeRef, fanout> children{};
+        };
+        struct LeafPlan {
+            store::Created<LeafRef, Leaf, S> node;
+            std::array<detail::Word, Leaf::bitmap_words> bitmap{};
+        };
+        Tx* tx_;
+        Root root_;
+        enum class Life { preparing, failed, committed };
+        Life life_ = Life::preparing;
+        std::map<std::pair<std::uint64_t, std::uint64_t>, BranchPlan> branches_;
+        std::map<std::uint64_t, LeafPlan> leaves_;
+        // Explicit zero-size construction keeps MSVC's Debug iterator-proxy
+        // allocation outside vector's noexcept default constructor. Optional
+        // provides default-constructible storage for move-only field tokens.
+        template<class Field> using Writes = std::vector<std::optional<store::PreparedWrite<S, Field>>>;
+        Writes<typename S::template stored_fixed_ref<std::byte>> links_ = Writes<typename S::template stored_fixed_ref<std::byte>>(std::size_t{0});
+        Writes<store::Held<S, Value>> entries_ = Writes<store::Held<S, Value>>(std::size_t{0});
+        Writes<detail::Word> bitmaps_ = Writes<detail::Word>(std::size_t{0});
+        BranchPlan& branch(Level level, const NodeRef& at, std::uint64_t index) {
+            const auto digit_count = base::NumberAccess::raw(level);
+            const auto prefix = digit_count * digit_bits >= key_bits ? 0 : index >> (digit_count * digit_bits);
+            const auto key = std::pair{digit_count, prefix};
+            auto found = branches_.find(key);
+            if (found != branches_.end()) {
+                return found->second;
+            }
+            BranchPlan plan{writable<Branch>(*tx_, at, level)};
+            const auto* node = plan.node.ref.read(*tx_);
+            for (std::size_t slot = 0; slot < fanout; ++slot) {
+                plan.children[slot] = node->children[slot].load(*tx_);
+            }
+            return branches_.emplace(key, std::move(plan)).first->second;
+        }
+        LeafPlan& leaf(const NodeRef& at, std::uint64_t index) {
+            const auto prefix = index >> digit_bits;
+            auto found = leaves_.find(prefix);
+            if (found != leaves_.end()) {
+                return found->second;
+            }
+            LeafPlan plan{writable<Leaf>(*tx_, at, Level::leaf())};
+            const auto* node = plan.node.ref.read(*tx_);
+            for (std::size_t word = 0; word < Leaf::bitmap_words; ++word) {
+                plan.bitmap[word] = node->present[word];
+            }
+            return leaves_.emplace(prefix, std::move(plan)).first->second;
+        }
+        NodeRef path(Level level, NodeRef at, std::uint64_t index, const Value& value) {
+            const auto slot = digit(level, index);
+            if (level.is_leaf()) {
+                auto& plan = leaf(at, index);
+                const auto word = slot / bitmap_bits;
+                plan.bitmap[word] = plan.bitmap[word].value() | bit(slot);
+                entries_.emplace_back(std::in_place, plan.node.object.slot(&Leaf::entries).element(store::ElementIndex::of(slot)).prepare(value));
+                bitmaps_.emplace_back(std::in_place, plan.node.object.slot(&Leaf::present).element(store::ElementIndex::of(word)).prepare(plan.bitmap[word]));
+                return plan.node.ref.template as<std::byte>();
+            }
+            auto& plan = branch(level, at, index);
+            auto child = path(level.below(), plan.children[slot], index, value);
+            if (child != plan.children[slot]) {
+                links_.emplace_back(std::in_place, plan.node.object.slot(&Branch::children).element(store::ElementIndex::of(slot)).prepare(child));
+                plan.children[slot] = std::move(child);
+            }
+            return plan.node.ref.template as<std::byte>();
+        }
+    public:
+        Batch(Tx& tx, const Root& root) : tx_(&tx), root_(root) {
+            static_cast<void>(tx.number());
+            validate_root(root);
+            if (!root.is_unallocated()) {
+                if (root.height_.is_leaf()) {
+                    static_cast<void>(open<Leaf>(tx, root.node_, root.height_));
+                } else {
+                    static_cast<void>(open<Branch>(tx, root.node_, root.height_));
+                }
+            }
+        }
+        Batch(const Batch&) = delete;
+        Batch& operator=(const Batch&) = delete;
+        void set(Key key, const Value& value) {
+            if (life_ != Life::preparing) {
+                throw InvalidBatchUse(life_ == Life::failed ? BatchFault::failed_preparation : BatchFault::already_committed);
+            }
+            try {
+                const auto index = index_of(key);
+                auto needed = Level::leaf();
+                while (!holds(needed, index)) {
+                    needed = needed.above();
+                }
+                if (root_.is_unallocated()) {
+                    root_ = Root(NodeRef::null(), needed);
+                }
+                while (root_.height_ < needed) {
+                    const auto above = root_.height_.above();
+                    auto& plan = branch(above, NodeRef::null(), 0);
+                    links_.emplace_back(std::in_place, plan.node.object.slot(&Branch::children).element(store::ElementIndex::of(0)).prepare(root_.node_));
+                    plan.children[0] = root_.node_;
+                    root_ = Root(plan.node.ref.template as<std::byte>(), above);
+                }
+                root_ = Root(path(root_.height_, root_.node_, index, value), root_.height_);
+            } catch (...) {
+                life_ = Life::failed;
+                throw;
+            }
+        }
+        const Root& prepared_root() const {
+            if (life_ != Life::preparing) {
+                throw InvalidBatchUse(life_ == Life::failed ? BatchFault::failed_preparation : BatchFault::already_committed);
+            }
+            return root_;
+        }
+        Location prepared_location(Key key) const {
+            static_cast<void>(prepared_root());
+            const auto index = index_of(key);
+            const auto found = leaves_.find(index >> digit_bits);
+            if (found == leaves_.end()) { throw InvalidBatchUse(BatchFault::key_not_prepared); }
+            const auto slot = digit(Level::leaf(), index);
+            if ((found->second.bitmap[slot / bitmap_bits].value() & bit(slot)) == 0) { throw InvalidBatchUse(BatchFault::key_not_prepared); }
+            return {found->second.node.ref.template as<std::byte>(), store::ElementIndex::of(slot)};
+        }
+        Root commit() && noexcept {
+            if (life_ != Life::preparing) {
+                std::terminate();
+            }
+            for (auto& link : links_) { std::move(*link).install(); }
+            for (auto& entry : entries_) { std::move(*entry).install(); }
+            for (auto& bitmap : bitmaps_) { std::move(*bitmap).install(); }
+            life_ = Life::committed;
+            return root_;
+        }
     };
     struct Removed { Root root; Removal removal; };
     static Root empty() noexcept { return {}; }
+
+    // A locator borrows a physical leaf version. It is useful for immutable
+    // append-only entries; owners retain its fixed reference, and must not
+    // remove/overwrite the referenced slot while relying on that locator.
+    template<class View> static store::ReadValue<S, Value> read_at(const View& view, const Location& location) {
+        static_cast<void>(view.number());
+        if (location.leaf.is_null()) { throw base::Damaged(base::Damage::inconsistent); }
+        const auto* leaf = open<Leaf>(view, location.leaf, Level::leaf());
+        const auto slot = base::NumberAccess::raw(location.slot);
+        if (slot >= fanout || !present(*leaf, static_cast<std::size_t>(slot))) { throw base::Damaged(base::Damage::inconsistent); }
+        return store::read_held<S, Value>(view, leaf->entries[static_cast<std::size_t>(slot)]);
+    }
 
     template<class View> static std::optional<Value> find(const View& view, const Root& root, Key key) {
         static_cast<void>(view.number());
@@ -122,7 +295,7 @@ public:
         if (!present(*leaf, slot)) {
             return std::nullopt;
         }
-        if constexpr (store::RuntimeReferenceFamily<Value>::value) {
+        if constexpr (!std::same_as<store::Held<S, Value>, Value>) {
             return store::read_held<S, Value>(view, leaf->entries[slot]);
         } else {
             return std::optional<Value>(std::in_place, detail::PlainCopy<Value>{leaf->entries[slot]});
@@ -192,7 +365,7 @@ private:
     static constexpr std::uint64_t bit(std::size_t slot) noexcept { return std::uint64_t{1} << (slot % bitmap_bits); }
     static bool present(const Leaf& leaf, std::size_t slot) noexcept { return (leaf.present[slot / bitmap_bits].value() & bit(slot)) != 0; }
     static Value zero_value() {
-        if constexpr (store::RuntimeReferenceFamily<Value>::value) {
+        if constexpr (!std::same_as<store::Held<S, Value>, Value>) {
             return Value::null();
         } else {
             return std::bit_cast<Value>(std::array<std::byte, sizeof(Value)>{});
@@ -369,3 +542,7 @@ private:
     }
 };
 } // namespace gyldan::radix_map
+
+namespace gyldan::base {
+template<class Ref> struct holds_no_address<radix_map::LeafLocation<Ref>> : std::false_type {};
+}

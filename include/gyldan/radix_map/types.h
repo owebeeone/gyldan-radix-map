@@ -10,6 +10,7 @@ namespace gyldan::radix_map {
 template<class Key> concept DenseKey = base::UnsignedTypedNumber<Key>;
 enum class LevelFault { above_highest, below_leaf };
 enum class WidthFault { not_a_power_of_two, too_small };
+enum class BatchFault { failed_preparation, already_committed, key_not_prepared };
 template<class Reason> class Refused : public std::logic_error {
     Reason reason_;
 public:
@@ -18,6 +19,7 @@ public:
 };
 using InvalidLevel = Refused<LevelFault>;
 using InvalidWidth = Refused<WidthFault>;
+using InvalidBatchUse = Refused<BatchFault>;
 enum class Removal { removed, absent };
 
 class NodeWidth : public base::TypedNumber<NodeWidth, std::uint64_t> {

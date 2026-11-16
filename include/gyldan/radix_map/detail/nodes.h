@@ -48,7 +48,7 @@ template<class S, class Width> struct Branch {
 template<class S, class Value, class Width> struct Leaf {
     using Held = store::Held<S, Value>;
     static_assert(base::StoreObject<Held> && alignof(Held) <= 8);
-    static constexpr bool reference_payload = store::RuntimeReferenceFamily<Value>::value;
+    static constexpr bool reference_payload = !std::same_as<Held, Value>;
     static constexpr auto store_type = node_type;
     static constexpr std::size_t fanout = static_cast<std::size_t>(base::NumberAccess::raw(Width::value));
     static constexpr auto entry_size = base::ByteCount::of<Held>();

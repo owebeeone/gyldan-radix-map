@@ -6,6 +6,36 @@ algorithm while binding it to the implemented base/store contract.
 
 Namespace gyldan::radix_map, target gyldan::radix_map, C++23, header-only.
 
+17 November addition for grow-list: `Map::Batch` prepares multiple `set`
+operations atomically before installing changes to transaction-owned nodes.
+Construction takes `(tx, root)`; call `set(key,value)` for each change, then
+`std::move(batch).commit()` to install without throwing and obtain the new root.
+Dropping a batch leaves old working and published roots unchanged, although
+unreachable fixed allocations may remain. Paths shared within a batch are
+prepared once. Failed/committed batches reject further sets with the named
+`InvalidBatchUse` reasons. No writer/root mutation or transaction closure may
+interleave preparation and commit; commit is single-use, like Store field tokens.
+
+`prepared_root()` is for preparing the owner's publication fields, not for
+lookup or publication before commit. `Map::StoredRoot::prepare(tx, field,root)`
+returns two prepared Store tokens for a nested StoredRoot field. Prepare these
+before committing the batch, then install the node and height tokens without
+a fallible step. This uses Store's validated `FieldSlot::member` accessor.
+Plain versus semantic value codecs are distinguished by whether their held
+and runtime types are identical, so custom Store HeldValue codecs can hold
+inline data and real stored references. Node admissibility is unchanged.
+
+`Map::Location` is a runtime `LeafLocation` (physical fixed leaf reference plus
+typed slot index), explicitly inadmissible as persistent plain data.
+`Batch::prepared_location(key)` supplies a locator for an occupied slot in a
+prepared leaf; absent/unprepared slots raise `key_not_prepared`. Only use it
+after successful commit. `Map::read_at(view,location)` validates and borrows
+that physical leaf slot without traversing the radix tree. Owners persist the
+reference/index through their Store fields and must keep the referenced entry
+immutable while relying on its locator. A locator selects a physical version,
+not a logical key's future replacement. It can retain an old leaf after other
+keys cause path copying.
+
 ```cpp
 template<store::AllocationStore S, DenseKey Key, store::HeldValue<S> Value,
          class Width = Width64>
