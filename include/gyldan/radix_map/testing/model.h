@@ -15,32 +15,46 @@
 
 namespace gyldan::radix_map::testing {
 class ModelKey : public base::TypedNumber<ModelKey, std::uint64_t> {
-public:
-    static constexpr ModelKey at(std::uint64_t key) noexcept { return ModelKey(key); }
-private:
+  public:
+    static constexpr ModelKey at(std::uint64_t key) noexcept {
+        return ModelKey(key);
+    }
+
+  private:
     friend struct base::NumberAccess;
+
     constexpr explicit ModelKey(std::uint64_t key) noexcept : TypedNumber(key) {}
-    static constexpr ModelKey from_representation(std::uint64_t key) noexcept { return at(key); }
+
+    static constexpr ModelKey from_representation(std::uint64_t key) noexcept {
+        return at(key);
+    }
 };
+
 struct ModelValue {
     base::Fixed<base::WireU64> key{};
     base::Fixed<base::WireU64> version{};
+
     static ModelValue of(ModelKey key, store::TransactionNumber version) noexcept {
         return {base::NumberAccess::raw(key), base::NumberAccess::raw(version)};
     }
-    friend bool operator==(const ModelValue& left, const ModelValue& right) noexcept {
-        return left.key.value() == right.key.value() && left.version.value() == right.version.value();
+
+    friend bool operator==(const ModelValue &left, const ModelValue &right) noexcept {
+        return left.key.value() == right.key.value() &&
+               left.version.value() == right.version.value();
     }
 };
-template<store::StoreWorld World> class MapAgainstModel : public ::testing::Test {
-public:
+
+template <store::StoreWorld World> class MapAgainstModel : public ::testing::Test {
+  public:
     using S = typename World::store;
     using Map = RadixMap<S, ModelKey, ModelValue>;
     using Model = std::map<std::uint64_t, ModelValue>;
-    template<class View> static void matches(const View& view, const typename Map::Root& root, const Model& model) {
+
+    template <class View>
+    static void matches(const View &view, const typename Map::Root &root, const Model &model) {
         Model visited;
         std::optional<std::uint64_t> previous;
-        Map::for_each(view, root, [&](ModelKey key, const ModelValue& value) {
+        Map::for_each(view, root, [&](ModelKey key, const ModelValue &value) {
             const auto index = base::NumberAccess::raw(key);
             if (previous) {
                 EXPECT_LT(*previous, index);
@@ -50,12 +64,14 @@ public:
         });
         EXPECT_EQ(visited, model);
         EXPECT_EQ(Map::is_empty(view, root), model.empty());
-        for (const auto& [key, value] : model) {
+        for (const auto &[key, value] : model) {
             EXPECT_EQ(Map::find(view, root, ModelKey::at(key)), value);
         }
     }
 };
+
 TYPED_TEST_SUITE_P(MapAgainstModel);
+
 TYPED_TEST_P(MapAgainstModel, HeightsAndRetainedSnapshots) {
     using W = TypeParam;
     using Map = typename TestFixture::Map;
@@ -63,10 +79,17 @@ TYPED_TEST_P(MapAgainstModel, HeightsAndRetainedSnapshots) {
     auto store = W::make_store();
     typename Map::Root root = Map::empty();
     Model model;
-    struct Snapshot { typename W::store::published view; typename Map::Root root; Model model; };
+
+    struct Snapshot {
+        typename W::store::published view;
+        typename Map::Root root;
+        Model model;
+    };
+
     std::vector<Snapshot> snapshots;
-    for (const auto key : {std::uint64_t{0}, std::uint64_t{63}, std::uint64_t{64}, std::uint64_t{4095},
-            std::uint64_t{4096}, std::uint64_t{1} << 60, std::numeric_limits<std::uint64_t>::max()}) {
+    for (const auto key :
+         {std::uint64_t{0}, std::uint64_t{63}, std::uint64_t{64}, std::uint64_t{4095},
+          std::uint64_t{4096}, std::uint64_t{1} << 60, std::numeric_limits<std::uint64_t>::max()}) {
         auto tx = W::begin(*store);
         const auto value = ModelValue::of(ModelKey::at(key), tx.number());
         root = Map::set(tx, root, ModelKey::at(key), value);
@@ -81,10 +104,11 @@ TYPED_TEST_P(MapAgainstModel, HeightsAndRetainedSnapshots) {
         TestFixture::matches(tx, root, model);
         snapshots.push_back({W::publish(*store, std::move(tx)), root, model});
     }
-    for (const auto& snapshot : snapshots) {
+    for (const auto &snapshot : snapshots) {
         TestFixture::matches(snapshot.view, snapshot.root, snapshot.model);
     }
 }
+
 TYPED_TEST_P(MapAgainstModel, RandomChangesAcrossTransactions) {
     using W = TypeParam;
     using Map = typename TestFixture::Map;
@@ -93,7 +117,13 @@ TYPED_TEST_P(MapAgainstModel, RandomChangesAcrossTransactions) {
     auto root = Map::empty();
     Model model;
     std::mt19937_64 random(20261115);
-    struct Snapshot { typename W::store::published view; typename Map::Root root; Model model; };
+
+    struct Snapshot {
+        typename W::store::published view;
+        typename Map::Root root;
+        Model model;
+    };
+
     std::vector<Snapshot> snapshots;
     for (unsigned generation = 0; generation < 18; ++generation) {
         auto tx = W::begin(*store);
@@ -118,14 +148,16 @@ TYPED_TEST_P(MapAgainstModel, RandomChangesAcrossTransactions) {
                 root = removed.root;
             }
             const auto found = model.find(key);
-            EXPECT_EQ(Map::find(tx, root, ModelKey::at(key)), found == model.end() ? std::nullopt : std::optional(found->second));
+            EXPECT_EQ(Map::find(tx, root, ModelKey::at(key)),
+                      found == model.end() ? std::nullopt : std::optional(found->second));
         }
         snapshots.push_back({W::publish(*store, std::move(tx)), root, model});
     }
-    for (const auto& snapshot : snapshots) {
+    for (const auto &snapshot : snapshots) {
         TestFixture::matches(snapshot.view, snapshot.root, snapshot.model);
     }
 }
+
 TYPED_TEST_P(MapAgainstModel, ForkAbandonAndRetainedEmptyNodes) {
     using W = TypeParam;
     using Map = typename TestFixture::Map;
@@ -164,6 +196,7 @@ TYPED_TEST_P(MapAgainstModel, ForkAbandonAndRetainedEmptyNodes) {
     TestFixture::matches(after, current, {});
     TestFixture::matches(published, root, model);
 }
+
 REGISTER_TYPED_TEST_SUITE_P(MapAgainstModel, HeightsAndRetainedSnapshots,
-    RandomChangesAcrossTransactions, ForkAbandonAndRetainedEmptyNodes);
-}
+                            RandomChangesAcrossTransactions, ForkAbandonAndRetainedEmptyNodes);
+} // namespace gyldan::radix_map::testing

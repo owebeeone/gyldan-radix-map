@@ -4,14 +4,19 @@ namespace rm = gyldan::radix_map;
 namespace gs = gyldan::store;
 namespace gb = gyldan::base;
 using TestKey = rm::testing::ModelKey;
+
 struct ImmovablePlainValue {
     gb::Fixed<gb::WireU64> word;
+
     explicit ImmovablePlainValue(gb::ByteCount count) : word(gb::NumberAccess::raw(count)) {}
-    ImmovablePlainValue(const ImmovablePlainValue&) = delete;
-    ImmovablePlainValue(ImmovablePlainValue&&) = delete;
-    ImmovablePlainValue& operator=(const ImmovablePlainValue&) = default;
+
+    ImmovablePlainValue(const ImmovablePlainValue &) = delete;
+    ImmovablePlainValue(ImmovablePlainValue &&) = delete;
+    ImmovablePlainValue &operator=(const ImmovablePlainValue &) = default;
 };
+
 static_assert(gb::PlainValue<ImmovablePlainValue>);
+
 TEST(Layout, PlainValueNeedNotHaveCopyOrMoveConstructors) {
     using Map = rm::RadixMap<gs::testing::SharedStore, TestKey, ImmovablePlainValue>;
     gs::testing::SharedStore store;
