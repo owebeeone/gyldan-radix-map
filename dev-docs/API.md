@@ -24,6 +24,12 @@ a fallible step. This uses Store's validated `FieldSlot::member` accessor.
 Plain versus semantic value codecs are distinguished by whether their held
 and runtime types are identical, so custom Store HeldValue codecs can hold
 inline data and real stored references. Node admissibility is unchanged.
+For removal, a custom semantic codec specializes
+`gyldan::radix_map::EmptySlot<S, Value>` with `static Value make()`. The value
+returned by `make()` must encode as an all-zero held slot through the Store
+binding. Plain values and Store reference families have default implementations.
+Presence is independent of that representation, so an occupied zero value or
+null reference remains a valid entry.
 
 `Map::Location` is a runtime `LeafLocation` (physical fixed leaf reference plus
 typed slot index), explicitly inadmissible as persistent plain data.

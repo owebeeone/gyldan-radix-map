@@ -42,6 +42,72 @@ using TestKey = rm::testing::ModelKey;
 using TestPayload = rm::testing::ModelValue;
 using TestMap = rm::RadixMap<gs::TestStore, TestKey, TestPayload>;
 
+struct InlineValue {
+    std::uint64_t number;
+    friend bool operator==(InlineValue, InlineValue) = default;
+};
+
+struct StoredInlineValue {
+    gb::Fixed<gb::WireU64> number{};
+
+    void install(InlineValue value) noexcept {
+        number = value.number;
+    }
+};
+
+namespace gyldan::store {
+template <> struct FieldValue<::StoredInlineValue> {
+    using type = ::InlineValue;
+};
+
+template <class S> struct ValueBinding<::InlineValue, S> {
+    using held = ::StoredInlineValue;
+    using read = ::InlineValue;
+
+    template <class View> static read read_value(const View &, const held &value) {
+        return {value.number.value()};
+    }
+};
+} // namespace gyldan::store
+
+namespace gyldan::radix_map {
+template <class S> struct EmptySlot<S, ::InlineValue> {
+    static InlineValue make() {
+        return {0};
+    }
+};
+} // namespace gyldan::radix_map
+
+TEST(Radix, RemovesCustomInlineValueWithoutValueNull) {
+    using Map = rm::RadixMap<gs::TestStore, TestKey, InlineValue>;
+    using Inspect = rm::testing::Inspect<Map>;
+    gs::TestStore store;
+    auto initial = store.begin();
+    const auto key = TestKey::at(0);
+    const auto neighbor = TestKey::at(1);
+    auto root = Map::set(initial, Map::empty(), key, InlineValue{42});
+    root = Map::set(initial, root, neighbor, InlineValue{0});
+    const auto published = store.publish(std::move(initial));
+    EXPECT_EQ(Map::find(published, root, key), InlineValue{42});
+
+    auto writer = store.begin();
+    const auto removed = Map::remove(writer, root, key);
+    ASSERT_EQ(removed.removal, rm::Removal::removed);
+    EXPECT_FALSE(Map::find(writer, removed.root, key));
+    EXPECT_EQ(Map::find(writer, removed.root, neighbor), InlineValue{0});
+    const auto bytes = Inspect::top(removed.root).read_bytes(writer);
+    constexpr auto offset = offsetof(Inspect::Leaf, entries);
+    for (const auto byte : bytes.subspan(offset, sizeof(StoredInlineValue))) {
+        EXPECT_EQ(byte, std::byte{});
+    }
+    const auto repeated = Map::remove(writer, removed.root, key);
+    EXPECT_EQ(repeated.removal, rm::Removal::absent);
+    EXPECT_EQ(repeated.root, removed.root);
+    const auto after = store.publish(std::move(writer));
+    EXPECT_FALSE(Map::find(after, removed.root, key));
+    EXPECT_EQ(Map::find(published, root, key), InlineValue{42});
+}
+
 static TestPayload payload(TestKey key) {
     return {gb::NumberAccess::raw(key), std::uint64_t{8}};
 }

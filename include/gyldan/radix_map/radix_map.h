@@ -24,6 +24,21 @@ template <class Ref> struct LeafLocation {
     store::ElementIndex slot;
 };
 
+// A custom semantic codec supplies the runtime value that encodes an empty slot.
+template <class S, class Value> struct EmptySlot {
+    static Value make()
+        requires std::same_as<store::Held<S, Value>, Value>
+    {
+        return detail::PlainZero<Value>{};
+    }
+
+    static Value make()
+        requires store::RuntimeReferenceFamily<Value>::value
+    {
+        return Value::null();
+    }
+};
+
 template <store::AllocationStore S, DenseKey Key, store::HeldValue<S> Value, class Width = Width64>
 class RadixMap {
     template <class> friend struct testing::Inspect;
@@ -414,7 +429,11 @@ class RadixMap {
         return Root(update(tx, grown.node_, grown.height_, index, put), grown.height_);
     }
 
-    static Removed remove(Tx &tx, const Root &root, Key key) {
+    static Removed remove(Tx &tx, const Root &root, Key key)
+        requires requires {
+            { EmptySlot<S, Value>::make() } -> std::same_as<Value>;
+        }
+    {
         if (!find(tx, root, key)) {
             return {root, Removal::absent};
         }
@@ -422,9 +441,9 @@ class RadixMap {
                          std::size_t slot) {
             const auto word_index = slot / bitmap_bits;
             detail::Word bitmap(leaf.present[word_index].value() & ~bit(slot));
-            const Value zero = zero_value();
+            const Value empty = EmptySlot<S, Value>::make();
             auto entry =
-                lease.slot(&Leaf::entries).element(store::ElementIndex::of(slot)).prepare(zero);
+                lease.slot(&Leaf::entries).element(store::ElementIndex::of(slot)).prepare(empty);
             auto presence = lease.slot(&Leaf::present)
                                 .element(store::ElementIndex::of(word_index))
                                 .prepare(bitmap);
@@ -476,14 +495,6 @@ class RadixMap {
 
     static bool present(const Leaf &leaf, std::size_t slot) noexcept {
         return (leaf.present[slot / bitmap_bits].value() & bit(slot)) != 0;
-    }
-
-    static Value zero_value() {
-        if constexpr (!std::same_as<store::Held<S, Value>, Value>) {
-            return Value::null();
-        } else {
-            return std::bit_cast<Value>(std::array<std::byte, sizeof(Value)>{});
-        }
     }
 
     static void validate_root(const Root &root) {
