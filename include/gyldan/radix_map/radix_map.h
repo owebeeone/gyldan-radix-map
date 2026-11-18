@@ -220,12 +220,14 @@ class RadixMap {
             return leaves_.emplace(prefix, std::move(plan)).first->second;
         }
 
-        NodeRef path(Level level, NodeRef at, std::uint64_t index, const Value &value) {
+        NodeRef path(Level level, NodeRef at, std::uint64_t index, const Value &value,
+                     bool deleting = false) {
             const auto slot = digit(level, index);
             if (level.is_leaf()) {
                 auto &plan = leaf(at, index);
                 const auto word = slot / bitmap_bits;
-                plan.bitmap[word] = plan.bitmap[word].value() | bit(slot);
+                plan.bitmap[word] = deleting ? plan.bitmap[word].value() & ~bit(slot)
+                                             : plan.bitmap[word].value() | bit(slot);
                 entries_.emplace_back(std::in_place, plan.node.object.slot(&Leaf::entries)
                                                          .element(store::ElementIndex::of(slot))
                                                          .prepare(value));
@@ -235,7 +237,7 @@ class RadixMap {
                 return plan.node.ref.template as<std::byte>();
             }
             auto &plan = branch(level, at, index);
-            auto child = path(level.below(), plan.children[slot], index, value);
+            auto child = path(level.below(), plan.children[slot], index, value, deleting);
             if (child != plan.children[slot]) {
                 links_.emplace_back(std::in_place, plan.node.object.slot(&Branch::children)
                                                        .element(store::ElementIndex::of(slot))
@@ -297,6 +299,44 @@ class RadixMap {
                                                             : BatchFault::already_committed);
             }
             return root_;
+        }
+
+        // Consult preparation mirrors as well as untouched stored nodes. The
+        // physical root may not contain pending links or presence bits yet.
+        bool contains(Key key) const {
+            static_cast<void>(prepared_root());
+            const auto index = index_of(key);
+            if (!holds(root_.height_, index)) { return false; }
+            auto level = root_.height_;
+            auto at = root_.node_;
+            while (!level.is_leaf()) {
+                const auto digits = base::NumberAccess::raw(level);
+                const auto prefix = digits * digit_bits >= key_bits ? 0 : index >> (digits * digit_bits);
+                const auto plan = branches_.find(std::pair{digits, prefix});
+                at = plan != branches_.end() ? plan->second.children[digit(level, index)]
+                                             : open<Branch>(*tx_, at, level)->children[digit(level, index)].load(*tx_);
+                if (at.is_null()) { return false; }
+                level = level.below();
+            }
+            const auto plan = leaves_.find(index >> digit_bits);
+            const auto slot = digit(Level::leaf(), index);
+            return plan != leaves_.end()
+                ? (plan->second.bitmap[slot / bitmap_bits].value() & bit(slot)) != 0
+                : present(*open<Leaf>(*tx_, at, level), slot);
+        }
+
+        Removal remove(Key key)
+            requires requires { { EmptySlot<S, Value>::make() } -> std::same_as<Value>; }
+        {
+            try {
+                if (!contains(key)) { return Removal::absent; }
+                root_ = Root(path(root_.height_, root_.node_, index_of(key),
+                                  EmptySlot<S, Value>::make(), true), root_.height_);
+                return Removal::removed;
+            } catch (...) {
+                life_ = Life::failed;
+                throw;
+            }
         }
 
         Location prepared_location(Key key) const {

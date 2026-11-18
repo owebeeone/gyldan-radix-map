@@ -3,6 +3,11 @@
 Status: 17 November 2026. Future experiments, not changes to the implemented
 contract or a commitment to replace the current representation.
 
+Update, 19 November 2026: the optional reference-directory prototype, narrower
+width measurements and adoption decision are recorded in
+[LOOK_ASIDE_EXPERIMENT.md](LOOK_ASIDE_EXPERIMENT.md). The default remains plain
+width 64; the prototype does not implement all candidate architectures below.
+
 ## Baseline and purpose
 
 Keep the current fixed-width copy-on-write radix map as the correctness and

@@ -1,5 +1,5 @@
 if(TARGET gyldan::testing AND GYLDAN_RADIX_MAP_USE_TESTING_SUPPORT)
-    add_executable(radix_tests radix_test.cpp allocation_probe.cpp)
+    add_executable(radix_tests radix_test.cpp look_aside_test.cpp allocation_probe.cpp)
     target_link_libraries(radix_tests PRIVATE gyldan::testing)
     set(extended_tests ON)
     include(CheckCXXSourceCompiles)

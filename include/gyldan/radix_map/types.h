@@ -68,6 +68,17 @@ struct Width64 {
     static constexpr NodeWidth value = NodeWidth::standard();
 };
 
+struct Width8 {
+    static constexpr NodeWidth value = NodeWidth::entries(8);
+};
+
+struct Width16 {
+    static constexpr NodeWidth value = NodeWidth::entries(16);
+};
+
+// Alpha directory layout policy. Rebuild/replay data when changing this width.
+using DirectoryWidth = Width64;
+
 template <DenseKey Key, class Width>
 class MapLevel : public base::TypedNumber<MapLevel<Key, Width>, std::uint64_t> {
     using Self = MapLevel;
