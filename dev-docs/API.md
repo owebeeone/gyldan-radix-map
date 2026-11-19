@@ -12,9 +12,11 @@ Construction takes `(tx, root)`; call `set(key,value)` for each change, then
 `std::move(batch).commit()` to install without throwing and obtain the new root.
 Dropping a batch leaves old working and published roots unchanged, although
 unreachable fixed allocations may remain. Paths shared within a batch are
-prepared once. Failed/committed batches reject further sets with the named
-`InvalidBatchUse` reasons. No writer/root mutation or transaction closure may
-interleave preparation and commit; commit is single-use, like Store field tokens.
+prepared once. A failed or committed batch rejects further preparation and
+inspection with the named `InvalidBatchUse` reasons. Preparation and inspection
+check writer liveness before consulting the batch mirrors. No writer/root
+mutation or transaction closure may interleave preparation and commit.
+Commit is single-use, like Store field tokens.
 
 `prepared_root()` is for preparing the owner's publication fields, not for
 lookup or publication before commit. `Map::StoredRoot::prepare(tx, field,root)`

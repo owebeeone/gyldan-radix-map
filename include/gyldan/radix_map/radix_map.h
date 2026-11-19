@@ -189,6 +189,14 @@ class RadixMap {
         Writes<store::Held<S, Value>> entries_ = Writes<store::Held<S, Value>>(std::size_t{0});
         Writes<detail::Word> bitmaps_ = Writes<detail::Word>(std::size_t{0});
 
+        void require_preparing() const {
+            if (life_ != Life::preparing) {
+                throw InvalidBatchUse(life_ == Life::failed ? BatchFault::failed_preparation
+                                                            : BatchFault::already_committed);
+            }
+            static_cast<void>(tx_->number());
+        }
+
         BranchPlan &branch(Level level, const NodeRef &at, std::uint64_t index) {
             const auto digit_count = base::NumberAccess::raw(level);
             const auto prefix =
@@ -247,6 +255,34 @@ class RadixMap {
             return plan.node.ref.template as<std::byte>();
         }
 
+        bool contains_prepared(Key key) const {
+            const auto index = index_of(key);
+            if (!holds(root_.height_, index)) {
+                return false;
+            }
+            auto level = root_.height_;
+            auto at = root_.node_;
+            while (!level.is_leaf()) {
+                const auto digits = base::NumberAccess::raw(level);
+                const auto prefix =
+                    digits * digit_bits >= key_bits ? 0 : index >> (digits * digit_bits);
+                const auto slot = digit(level, index);
+                const auto plan = branches_.find(std::pair{digits, prefix});
+                at = plan != branches_.end()
+                         ? plan->second.children[slot]
+                         : open<Branch>(*tx_, at, level)->children[slot].load(*tx_);
+                if (at.is_null()) {
+                    return false;
+                }
+                level = level.below();
+            }
+            const auto plan = leaves_.find(index >> digit_bits);
+            const auto slot = digit(Level::leaf(), index);
+            return plan != leaves_.end()
+                       ? (plan->second.bitmap[slot / bitmap_bits].value() & bit(slot)) != 0
+                       : present(*open<Leaf>(*tx_, at, level), slot);
+        }
+
       public:
         Batch(Tx &tx, const Root &root) : tx_(&tx), root_(root) {
             static_cast<void>(tx.number());
@@ -264,10 +300,7 @@ class RadixMap {
         Batch &operator=(const Batch &) = delete;
 
         void set(Key key, const Value &value) {
-            if (life_ != Life::preparing) {
-                throw InvalidBatchUse(life_ == Life::failed ? BatchFault::failed_preparation
-                                                            : BatchFault::already_committed);
-            }
+            require_preparing();
             try {
                 const auto index = index_of(key);
                 auto needed = Level::leaf();
@@ -294,44 +327,30 @@ class RadixMap {
         }
 
         const Root &prepared_root() const {
-            if (life_ != Life::preparing) {
-                throw InvalidBatchUse(life_ == Life::failed ? BatchFault::failed_preparation
-                                                            : BatchFault::already_committed);
-            }
+            require_preparing();
             return root_;
         }
 
         // Consult preparation mirrors as well as untouched stored nodes. The
         // physical root may not contain pending links or presence bits yet.
         bool contains(Key key) const {
-            static_cast<void>(prepared_root());
-            const auto index = index_of(key);
-            if (!holds(root_.height_, index)) { return false; }
-            auto level = root_.height_;
-            auto at = root_.node_;
-            while (!level.is_leaf()) {
-                const auto digits = base::NumberAccess::raw(level);
-                const auto prefix = digits * digit_bits >= key_bits ? 0 : index >> (digits * digit_bits);
-                const auto plan = branches_.find(std::pair{digits, prefix});
-                at = plan != branches_.end() ? plan->second.children[digit(level, index)]
-                                             : open<Branch>(*tx_, at, level)->children[digit(level, index)].load(*tx_);
-                if (at.is_null()) { return false; }
-                level = level.below();
-            }
-            const auto plan = leaves_.find(index >> digit_bits);
-            const auto slot = digit(Level::leaf(), index);
-            return plan != leaves_.end()
-                ? (plan->second.bitmap[slot / bitmap_bits].value() & bit(slot)) != 0
-                : present(*open<Leaf>(*tx_, at, level), slot);
+            require_preparing();
+            return contains_prepared(key);
         }
 
         Removal remove(Key key)
-            requires requires { { EmptySlot<S, Value>::make() } -> std::same_as<Value>; }
+            requires requires {
+                { EmptySlot<S, Value>::make() } -> std::same_as<Value>;
+            }
         {
+            require_preparing();
             try {
-                if (!contains(key)) { return Removal::absent; }
+                if (!contains_prepared(key)) {
+                    return Removal::absent;
+                }
                 root_ = Root(path(root_.height_, root_.node_, index_of(key),
-                                  EmptySlot<S, Value>::make(), true), root_.height_);
+                                  EmptySlot<S, Value>::make(), true),
+                             root_.height_);
                 return Removal::removed;
             } catch (...) {
                 life_ = Life::failed;
@@ -340,7 +359,7 @@ class RadixMap {
         }
 
         Location prepared_location(Key key) const {
-            static_cast<void>(prepared_root());
+            require_preparing();
             const auto index = index_of(key);
             const auto found = leaves_.find(index >> digit_bits);
             if (found == leaves_.end()) {

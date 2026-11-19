@@ -11,6 +11,7 @@ namespace r = gyldan::radix_map;
 using S = s::TestStore;
 using K = s::Quantity<struct KeyTag>;
 using V = S::fixed_ref<std::byte>;
+
 template <class M> void run(const char *name, unsigned per_transaction) {
     S store;
     auto first = store.begin();
@@ -18,9 +19,15 @@ template <class M> void run(const char *name, unsigned per_transaction) {
     store.publish(std::move(first));
     auto root = M::empty();
     std::mt19937_64 random(7319);
-    struct Snapshot { S::published view; typename M::Root root; std::map<K,V> model; };
+
+    struct Snapshot {
+        S::published view;
+        typename M::Root root;
+        std::map<K, V> model;
+    };
+
     std::vector<Snapshot> history;
-    std::map<K,V> model;
+    std::map<K, V> model;
     for (unsigned transaction = 0; transaction < 200; ++transaction) {
         auto tx = store.begin();
         for (unsigned step = 0; step < per_transaction; ++step) {
@@ -33,9 +40,11 @@ template <class M> void run(const char *name, unsigned per_transaction) {
         history.push_back({published, root, model});
     }
     for (const auto &snapshot : history) {
-        std::map<K,V> found;
-        M::for_each(snapshot.view, snapshot.root, [&](K k, V v) { found.emplace(k,v); });
-        if (found != snapshot.model) { throw std::runtime_error("history mismatch"); }
+        std::map<K, V> found;
+        M::for_each(snapshot.view, snapshot.root, [&](K k, V v) { found.emplace(k, v); });
+        if (found != snapshot.model) {
+            throw std::runtime_error("history mismatch");
+        }
         for (const auto &[key, value] : found) {
             if (M::find(snapshot.view, snapshot.root, key) != value) {
                 throw std::runtime_error("point mismatch");
@@ -44,17 +53,20 @@ template <class M> void run(const char *name, unsigned per_transaction) {
     }
     std::size_t bytes = 0;
     const auto image = store.image();
-    for (const auto &allocation : image) { bytes += allocation.bytes.size(); }
+    for (const auto &allocation : image) {
+        bytes += allocation.bytes.size();
+    }
     std::cout << "{\"policy\":\"" << name << "\",\"updates_per_transaction\":" << per_transaction
               << ",\"transactions\":200,\"structural_bytes\":" << bytes - 8
               << ",\"allocations\":" << image.size() - 1 << "}\n";
 }
+
 int main() {
     for (unsigned updates : {1U, 16U}) {
-        run<r::RadixMap<S,K,V,r::Width64>>("w64", updates);
-        run<r::RadixMap<S,K,V,r::Width16>>("w16", updates);
-        run<r::LookAsideMap<S,K,V,r::Width16,16>>("w16-d16", updates);
-        run<r::LookAsideMap<S,K,V,r::Width16,48>>("w16-d48", updates);
-        run<r::LookAsideMap<S,K,V,r::Width64,48>>("w64-d48", updates);
+        run<r::RadixMap<S, K, V, r::Width64>>("w64", updates);
+        run<r::RadixMap<S, K, V, r::Width16>>("w16", updates);
+        run<r::LookAsideMap<S, K, V, r::Width16, 16>>("w16-d16", updates);
+        run<r::LookAsideMap<S, K, V, r::Width16, 48>>("w16-d48", updates);
+        run<r::LookAsideMap<S, K, V, r::Width64, 48>>("w64-d48", updates);
     }
 }

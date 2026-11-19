@@ -15,23 +15,29 @@ using Map = r::LookAsideMap<S, Key, Value, r::Width4, 4>;
 using Word = b::Fixed<b::WireU64>;
 
 Value value(S::transaction &tx, std::uint64_t number) {
-    return S::fixed_ref<Word>::create(tx, [&](Word &word) { word = number; })
-        .ref.as<std::byte>();
+    return S::fixed_ref<Word>::create(tx, [&](Word &word) { word = number; }).ref.as<std::byte>();
 }
 
-struct Owner { Map::StoredRoot root; };
+struct Owner {
+    Map::StoredRoot root;
+};
 } // namespace
 
 namespace gyldan::store {
-template <> struct ObjectLayout<::Owner, ::S>
-    : MemberLayout<::Owner, ::S, &::Owner::root> {};
+template <> struct ObjectLayout<::Owner, ::S> : MemberLayout<::Owner, ::S, &::Owner::root> {};
 } // namespace gyldan::store
 
 TEST(LookAside, ModelHistoryDeletionNullAndStoredRootAcrossFolds) {
     S store;
     auto root = Map::empty();
     std::map<Key, Value> expected;
-    struct Saved { S::published view; Map::Root root; std::map<Key, Value> values; };
+
+    struct Saved {
+        S::published view;
+        Map::Root root;
+        std::map<Key, Value> values;
+    };
+
     std::vector<Saved> history;
     std::mt19937_64 random(7319);
     for (unsigned step = 0; step < 120; ++step) {
@@ -39,7 +45,8 @@ TEST(LookAside, ModelHistoryDeletionNullAndStoredRootAcrossFolds) {
         const auto key = Key::at(random() % 17);
         if (step % 3 == 0) {
             const auto removed = Map::remove(tx, root, key);
-            EXPECT_EQ(removed.removal, expected.contains(key) ? r::Removal::removed : r::Removal::absent);
+            EXPECT_EQ(removed.removal,
+                      expected.contains(key) ? r::Removal::removed : r::Removal::absent);
             root = removed.root;
             expected.erase(key);
         } else {
@@ -48,9 +55,8 @@ TEST(LookAside, ModelHistoryDeletionNullAndStoredRootAcrossFolds) {
             root = Map::set(tx, root, key, payload);
             expected.insert_or_assign(key, payload);
         }
-        const auto owner = S::fixed_ref<Owner>::create(tx, [&](Owner &holder) {
-            holder.root.store(tx, root);
-        });
+        const auto owner =
+            S::fixed_ref<Owner>::create(tx, [&](Owner &holder) { holder.root.store(tx, root); });
         auto published = store.publish(std::move(tx));
         const auto loaded = owner.ref.read(published)->root.load(published);
         history.push_back({published, loaded, expected});
@@ -63,7 +69,9 @@ TEST(LookAside, ModelHistoryDeletionNullAndStoredRootAcrossFolds) {
                 const auto found = Map::find(saved.view, saved.root, Key::at(k));
                 const auto wanted = saved.values.find(Key::at(k));
                 ASSERT_EQ(found.has_value(), wanted != saved.values.end());
-                if (found) { EXPECT_EQ(*found, wanted->second); }
+                if (found) {
+                    EXPECT_EQ(*found, wanted->second);
+                }
             }
         }
     }
@@ -151,10 +159,15 @@ TEST(LookAside, RejectsCorruptCountShapeTombstonesAndDuplicateKeys) {
         auto root = Map::set(tx, Map::empty(), Key::at(1), Value::null());
         root = Map::set(tx, root, Key::at(2), Value::null());
         auto lease = Inspect::top(root).write(tx);
-        if (corruption == 0) { lease.slot(&Head::count).store(Word(std::uint64_t{65})); }
-        else if (corruption == 1) { lease.slot(&Head::shape).store(Word{}); }
-        else if (corruption == 2) { lease.slot(&Head::deleted).store(Word(std::uint64_t{8})); }
-        else { lease.slot(&Head::keys).element(s::ElementIndex::of(1)).store(Word(std::uint64_t{1})); }
+        if (corruption == 0) {
+            lease.slot(&Head::count).store(Word(std::uint64_t{65}));
+        } else if (corruption == 1) {
+            lease.slot(&Head::shape).store(Word{});
+        } else if (corruption == 2) {
+            lease.slot(&Head::deleted).store(Word(std::uint64_t{8}));
+        } else {
+            lease.slot(&Head::keys).element(s::ElementIndex::of(1)).store(Word(std::uint64_t{1}));
+        }
         EXPECT_THROW(Map::find(tx, root, Key::at(1)), b::Damaged);
     }
 }
@@ -165,17 +178,25 @@ TEST(LookAside, OneBatchConsolidatesRepeatedUpdatesAndDeletesBeforeInstallation)
     const auto payload = value(tx, 5);
     const auto original = Map::set(tx, Map::empty(), Key::at(999), payload);
     Map::Batch batch(tx, original);
-    for (std::uint64_t key = 0; key < 40; ++key) { batch.set(Key::at(key), payload); }
-    for (std::uint64_t key = 0; key < 20; ++key) { batch.erase(Key::at(key)); }
+    for (std::uint64_t key = 0; key < 40; ++key) {
+        batch.set(Key::at(key), payload);
+    }
+    for (std::uint64_t key = 0; key < 20; ++key) {
+        batch.erase(Key::at(key));
+    }
     batch.set(Key::at(3), Value::null());
     EXPECT_FALSE(Map::find(tx, original, Key::at(0)));
     const auto edited = std::move(batch).commit();
     const auto published = store.publish(std::move(tx));
     for (std::uint64_t key = 0; key < 40; ++key) {
         const auto found = Map::find(published, edited, Key::at(key));
-        if (key == 3) { EXPECT_EQ(found, Value::null()); }
-        else if (key < 20) { EXPECT_FALSE(found); }
-        else { EXPECT_EQ(found, payload); }
+        if (key == 3) {
+            EXPECT_EQ(found, Value::null());
+        } else if (key < 20) {
+            EXPECT_FALSE(found);
+        } else {
+            EXPECT_EQ(found, payload);
+        }
     }
     EXPECT_EQ(Map::find(published, edited, Key::at(999)), payload);
 }
@@ -201,10 +222,15 @@ TEST(LookAside, LargerBufferPreservesHistoryAndAllowsHashCollisions) {
     }
     const auto current = store.publish(std::move(next));
     for (std::uint64_t key = 0; key < 128; ++key) {
-        if (key < 64) { EXPECT_EQ(Large::find(old, root, Key::at(key * 64 + 1)), payload); }
+        if (key < 64) {
+            EXPECT_EQ(Large::find(old, root, Key::at(key * 64 + 1)), payload);
+        }
         const auto found = Large::find(current, edited, Key::at(key * 64 + 1));
-        if (key < 64 && key % 2 == 0) { EXPECT_FALSE(found); }
-        else { EXPECT_EQ(found, Value::null()); }
+        if (key < 64 && key % 2 == 0) {
+            EXPECT_FALSE(found);
+        } else {
+            EXPECT_EQ(found, Value::null());
+        }
     }
 }
 

@@ -332,6 +332,53 @@ TEST(Transactions, ClosedWriterIsRejectedEvenForAnUnallocatedRoot) {
               gs::TransactionFault::not_open);
 }
 
+TEST(Transactions, PreparedBatchRefusesClosedWriterBeforeLookupShortcuts) {
+    gs::TestStore store;
+    const auto key = TestKey::at(4096);
+    auto empty_writer = store.begin();
+    TestMap::Batch empty(empty_writer, TestMap::empty());
+    store.abandon(std::move(empty_writer));
+    EXPECT_EQ(gt::reason_of(&gs::InvalidTransaction::fault, [&] { empty.contains(key); }),
+              gs::TransactionFault::not_open);
+    EXPECT_EQ(gt::reason_of(&gs::InvalidTransaction::fault, [&] { empty.remove(key); }),
+              gs::TransactionFault::not_open);
+
+    auto writer = store.begin();
+    TestMap::Batch mirrored(writer, TestMap::empty());
+    mirrored.set(key, TestPayload{});
+    ASSERT_TRUE(mirrored.contains(key));
+    store.publish(std::move(writer));
+    EXPECT_EQ(gt::reason_of(&gs::InvalidTransaction::fault, [&] { mirrored.contains(key); }),
+              gs::TransactionFault::not_open);
+    EXPECT_EQ(gt::reason_of(&gs::InvalidTransaction::fault, [&] { mirrored.remove(key); }),
+              gs::TransactionFault::not_open);
+    EXPECT_EQ(gt::reason_of(&gs::InvalidTransaction::fault, [&] { mirrored.prepared_root(); }),
+              gs::TransactionFault::not_open);
+    EXPECT_EQ(
+        gt::reason_of(&gs::InvalidTransaction::fault, [&] { mirrored.prepared_location(key); }),
+        gs::TransactionFault::not_open);
+}
+
+TEST(Transactions, BatchRemovalPreservesCommittedAndFailedStages) {
+    gs::TestStore store;
+    auto writer = store.begin();
+    const auto key = TestKey::at(1);
+    TestMap::Batch committed(writer, TestMap::empty());
+    std::move(committed).commit();
+    EXPECT_EQ(gt::reason_of(&rm::InvalidBatchUse::fault, [&] { committed.remove(key); }),
+              rm::BatchFault::already_committed);
+    EXPECT_EQ(
+        gt::reason_of(&rm::InvalidBatchUse::fault, [&] { committed.set(key, TestPayload{}); }),
+        rm::BatchFault::already_committed);
+
+    TestMap::Batch failed(writer, TestMap::empty());
+    store.fail_creation(gs::CreationOrdinal::of(1));
+    EXPECT_EQ(gt::reason_of(&gs::AllocationRefused::fault, [&] { failed.set(key, TestPayload{}); }),
+              gs::AllocationFault::no_room);
+    EXPECT_EQ(gt::reason_of(&rm::InvalidBatchUse::fault, [&] { failed.remove(key); }),
+              rm::BatchFault::failed_preparation);
+}
+
 TEST(Transactions, ForeignRootCannotLookLikeAnAbsentOutOfRangeKey) {
     gs::TestStore first;
     gs::TestStore second;
