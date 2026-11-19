@@ -10,7 +10,6 @@
 #include <utility>
 #include <map>
 #include <tuple>
-#include <vector>
 #include <gyldan/store/concepts.h>
 #include <gyldan/radix_map/detail/nodes.h>
 
@@ -162,6 +161,8 @@ class RadixMap {
     class Batch {
         using BranchRef = typename S::template fixed_ref<Branch>;
         using LeafRef = typename S::template fixed_ref<Leaf>;
+        using StoredNodeRef = typename S::template stored_fixed_ref<std::byte>;
+        using BranchKey = std::pair<std::uint64_t, std::uint64_t>;
 
         struct BranchPlan {
             store::Created<BranchRef, Branch, S> node;
@@ -177,17 +178,15 @@ class RadixMap {
         Root root_;
         enum class Life { preparing, failed, committed };
         Life life_ = Life::preparing;
-        std::map<std::pair<std::uint64_t, std::uint64_t>, BranchPlan> branches_;
+        std::map<BranchKey, BranchPlan> branches_;
         std::map<std::uint64_t, LeafPlan> leaves_;
-        // Explicit zero-size construction keeps MSVC's Debug iterator-proxy
-        // allocation outside vector's noexcept default constructor. Optional
-        // provides default-constructible storage for move-only field tokens.
-        template <class Field>
-        using Writes = std::vector<std::optional<store::PreparedWrite<S, Field>>>;
-        Writes<typename S::template stored_fixed_ref<std::byte>> links_ =
-            Writes<typename S::template stored_fixed_ref<std::byte>>(std::size_t{0});
-        Writes<store::Held<S, Value>> entries_ = Writes<store::Held<S, Value>>(std::size_t{0});
-        Writes<detail::Word> bitmaps_ = Writes<detail::Word>(std::size_t{0});
+        // Keep the last prepared write to each destination. Store requires
+        // that the destination remain unchanged until its token is installed.
+        template <class KeyType, class Field>
+        using Writes = std::map<KeyType, std::optional<store::PreparedWrite<S, Field>>>;
+        Writes<std::pair<BranchKey, std::size_t>, StoredNodeRef> links_;
+        Writes<std::uint64_t, store::Held<S, Value>> entries_;
+        Writes<std::pair<std::uint64_t, std::size_t>, detail::Word> bitmaps_;
 
         void require_preparing() const {
             if (life_ != Life::preparing) {
@@ -197,11 +196,14 @@ class RadixMap {
             static_cast<void>(tx_->number());
         }
 
-        BranchPlan &branch(Level level, const NodeRef &at, std::uint64_t index) {
+        static BranchKey branch_key(Level level, std::uint64_t index) {
             const auto digit_count = base::NumberAccess::raw(level);
             const auto prefix =
                 digit_count * digit_bits >= key_bits ? 0 : index >> (digit_count * digit_bits);
-            const auto key = std::pair{digit_count, prefix};
+            return {digit_count, prefix};
+        }
+
+        BranchPlan &branch(Level level, const NodeRef &at, BranchKey key) {
             auto found = branches_.find(key);
             if (found != branches_.end()) {
                 return found->second;
@@ -212,6 +214,13 @@ class RadixMap {
                 plan.children[slot] = node->children[slot].load(*tx_);
             }
             return branches_.emplace(key, std::move(plan)).first->second;
+        }
+
+        void prepare_child(BranchPlan &plan, BranchKey key, std::size_t slot, NodeRef child) {
+            links_[{key, slot}].emplace(plan.node.object.slot(&Branch::children)
+                                            .element(store::ElementIndex::of(slot))
+                                            .prepare(child));
+            plan.children[slot] = std::move(child);
         }
 
         LeafPlan &leaf(const NodeRef &at, std::uint64_t index) {
@@ -236,21 +245,20 @@ class RadixMap {
                 const auto word = slot / bitmap_bits;
                 plan.bitmap[word] = deleting ? plan.bitmap[word].value() & ~bit(slot)
                                              : plan.bitmap[word].value() | bit(slot);
-                entries_.emplace_back(std::in_place, plan.node.object.slot(&Leaf::entries)
-                                                         .element(store::ElementIndex::of(slot))
-                                                         .prepare(value));
-                bitmaps_.emplace_back(std::in_place, plan.node.object.slot(&Leaf::present)
-                                                         .element(store::ElementIndex::of(word))
-                                                         .prepare(plan.bitmap[word]));
+                entries_[index].emplace(plan.node.object.slot(&Leaf::entries)
+                                            .element(store::ElementIndex::of(slot))
+                                            .prepare(value));
+                bitmaps_[{index >> digit_bits, word}].emplace(
+                    plan.node.object.slot(&Leaf::present)
+                        .element(store::ElementIndex::of(word))
+                        .prepare(plan.bitmap[word]));
                 return plan.node.ref.template as<std::byte>();
             }
-            auto &plan = branch(level, at, index);
+            const auto key = branch_key(level, index);
+            auto &plan = branch(level, at, key);
             auto child = path(level.below(), plan.children[slot], index, value, deleting);
             if (child != plan.children[slot]) {
-                links_.emplace_back(std::in_place, plan.node.object.slot(&Branch::children)
-                                                       .element(store::ElementIndex::of(slot))
-                                                       .prepare(child));
-                plan.children[slot] = std::move(child);
+                prepare_child(plan, key, slot, std::move(child));
             }
             return plan.node.ref.template as<std::byte>();
         }
@@ -263,11 +271,8 @@ class RadixMap {
             auto level = root_.height_;
             auto at = root_.node_;
             while (!level.is_leaf()) {
-                const auto digits = base::NumberAccess::raw(level);
-                const auto prefix =
-                    digits * digit_bits >= key_bits ? 0 : index >> (digits * digit_bits);
                 const auto slot = digit(level, index);
-                const auto plan = branches_.find(std::pair{digits, prefix});
+                const auto plan = branches_.find(branch_key(level, index));
                 at = plan != branches_.end()
                          ? plan->second.children[slot]
                          : open<Branch>(*tx_, at, level)->children[slot].load(*tx_);
@@ -312,11 +317,9 @@ class RadixMap {
                 }
                 while (root_.height_ < needed) {
                     const auto above = root_.height_.above();
-                    auto &plan = branch(above, NodeRef::null(), 0);
-                    links_.emplace_back(std::in_place, plan.node.object.slot(&Branch::children)
-                                                           .element(store::ElementIndex::of(0))
-                                                           .prepare(root_.node_));
-                    plan.children[0] = root_.node_;
+                    const auto branch_slot = branch_key(above, 0);
+                    auto &plan = branch(above, NodeRef::null(), branch_slot);
+                    prepare_child(plan, branch_slot, 0, root_.node_);
                     root_ = Root(plan.node.ref.template as<std::byte>(), above);
                 }
                 root_ = Root(path(root_.height_, root_.node_, index, value), root_.height_);
@@ -377,13 +380,13 @@ class RadixMap {
                 std::terminate();
             }
             for (auto &link : links_) {
-                std::move(*link).install();
+                std::move(*link.second).install();
             }
             for (auto &entry : entries_) {
-                std::move(*entry).install();
+                std::move(*entry.second).install();
             }
             for (auto &bitmap : bitmaps_) {
-                std::move(*bitmap).install();
+                std::move(*bitmap.second).install();
             }
             life_ = Life::committed;
             return root_;

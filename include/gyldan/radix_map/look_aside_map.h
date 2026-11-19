@@ -7,7 +7,6 @@
 #include <map>
 #include <optional>
 #include <tuple>
-#include <vector>
 #include <gyldan/radix_map/radix_map.h>
 
 namespace gyldan::radix_map::detail {
@@ -173,10 +172,11 @@ class LookAsideMap {
             std::declval<Tx &>(), std::declval<store::FieldSlot<S, typename Base::StoredRoot>>(),
             std::declval<const typename Base::Root &>()));
         std::optional<BaseWrite> base_write_;
-        template <class Field>
-        using Writes = std::vector<std::optional<store::PreparedWrite<S, Field>>>;
-        Writes<detail::Word> words_ = Writes<detail::Word>(std::size_t{0});
-        Writes<store::Held<S, Value>> entries_ = Writes<store::Held<S, Value>>(std::size_t{0});
+        template <class Field> using Write = std::optional<store::PreparedWrite<S, Field>>;
+        std::array<Write<detail::Word>, Capacity> key_writes_{};
+        std::array<Write<store::Held<S, Value>>, Capacity> value_writes_{};
+        Write<detail::Word> count_write_;
+        Write<detail::Word> deleted_write_;
         enum class Life { preparing, failed, committed };
         Life life_ = Life::preparing;
 
@@ -230,11 +230,9 @@ class LookAsideMap {
                                                           folding_->prepared_root()));
             for (std::size_t index = 0; index < Capacity; ++index) {
                 const auto slot = store::ElementIndex::of(index);
-                words_.emplace_back(
-                    std::in_place,
+                key_writes_[index].emplace(
                     head_->object.slot(&Head::keys).element(slot).prepare(detail::Word{}));
-                entries_.emplace_back(
-                    std::in_place,
+                value_writes_[index].emplace(
                     head_->object.slot(&Head::values).element(slot).prepare(Value::null()));
                 keys_[index] = 0;
                 values_[index] = Value::null();
@@ -257,22 +255,21 @@ class LookAsideMap {
                     index = 0;
                 }
                 const auto slot = store::ElementIndex::of(index);
-                entries_.emplace_back(
-                    std::in_place, head_->object.slot(&Head::values).element(slot).prepare(value));
-                words_.emplace_back(std::in_place,
-                                    head_->object.slot(&Head::keys)
-                                        .element(slot)
-                                        .prepare(detail::Word(base::NumberAccess::raw(key))));
+                value_writes_[index].emplace(
+                    head_->object.slot(&Head::values).element(slot).prepare(value));
+                key_writes_[index].emplace(
+                    head_->object.slot(&Head::keys)
+                        .element(slot)
+                        .prepare(detail::Word(base::NumberAccess::raw(key))));
                 const auto bit = std::uint64_t{1} << index;
                 deleted_ = deleted ? deleted_ | bit : deleted_ & ~bit;
-                words_.emplace_back(
-                    std::in_place,
+                deleted_write_.emplace(
                     head_->object.slot(&Head::deleted).prepare(detail::Word(deleted_)));
                 if (index == count_) {
                     ++count_;
                 }
-                words_.emplace_back(std::in_place,
-                                    head_->object.slot(&Head::count).prepare(detail::Word(count_)));
+                count_write_.emplace(
+                    head_->object.slot(&Head::count).prepare(detail::Word(count_)));
                 keys_[index] = base::NumberAccess::raw(key);
                 values_[index] = value;
                 loaded_[index] = true;
@@ -311,6 +308,7 @@ class LookAsideMap {
                 throw InvalidBatchUse(life_ == Life::failed ? BatchFault::failed_preparation
                                                             : BatchFault::already_committed);
             }
+            static_cast<void>(tx_->number());
             return root_;
         }
 
@@ -325,11 +323,21 @@ class LookAsideMap {
                 std::move(std::get<0>(*base_write_)).install();
                 std::move(std::get<1>(*base_write_)).install();
             }
-            for (auto &word : words_) {
-                std::move(*word).install();
+            for (auto &key : key_writes_) {
+                if (key) {
+                    std::move(*key).install();
+                }
             }
-            for (auto &entry : entries_) {
-                std::move(*entry).install();
+            for (auto &value : value_writes_) {
+                if (value) {
+                    std::move(*value).install();
+                }
+            }
+            if (count_write_) {
+                std::move(*count_write_).install();
+            }
+            if (deleted_write_) {
+                std::move(*deleted_write_).install();
             }
             life_ = Life::committed;
             return root_;

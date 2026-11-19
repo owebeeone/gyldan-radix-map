@@ -3,11 +3,13 @@
 #include <gyldan/radix_map/testing/model.h>
 #include <gyldan/radix_map/testing/look_aside_inspect.h>
 #include <gyldan/store/plain_store.h>
+#include <gyldan/testing/reason.h>
 
 namespace {
 namespace r = gyldan::radix_map;
 namespace s = gyldan::store;
 namespace b = gyldan::base;
+namespace t = gyldan::testing;
 using S = s::TestStore;
 using Key = r::testing::ModelKey;
 using Value = S::fixed_ref<std::byte>;
@@ -186,7 +188,11 @@ TEST(LookAside, OneBatchConsolidatesRepeatedUpdatesAndDeletesBeforeInstallation)
     }
     batch.set(Key::at(3), Value::null());
     EXPECT_FALSE(Map::find(tx, original, Key::at(0)));
+    const auto head_type = s::ObjectType::named("rdelta");
+    const auto assignments = b::NumberAccess::raw(store.counts(head_type).assignments);
     const auto edited = std::move(batch).commit();
+    // The base's two fields, four keys, four values, count, and deletion mask.
+    EXPECT_EQ(b::NumberAccess::raw(store.counts(head_type).assignments) - assignments, 12U);
     const auto published = store.publish(std::move(tx));
     for (std::uint64_t key = 0; key < 40; ++key) {
         const auto found = Map::find(published, edited, Key::at(key));
@@ -199,6 +205,32 @@ TEST(LookAside, OneBatchConsolidatesRepeatedUpdatesAndDeletesBeforeInstallation)
         }
     }
     EXPECT_EQ(Map::find(published, edited, Key::at(999)), payload);
+}
+
+TEST(LookAside, PreparedRootRequiresAnOpenWriterAndPreparingBatch) {
+    S store;
+    auto abandoned_writer = store.begin();
+    Map::Batch empty(abandoned_writer, Map::empty());
+    store.abandon(std::move(abandoned_writer));
+    EXPECT_EQ(t::reason_of(&s::InvalidTransaction::fault, [&] { empty.prepared_root(); }),
+              s::TransactionFault::not_open);
+
+    auto writer = store.begin();
+    Map::Batch populated(writer, Map::empty());
+    populated.set(Key::at(1), Value::null());
+    EXPECT_FALSE(populated.prepared_root().is_unallocated());
+    Map::Batch committed(writer, Map::empty());
+    std::move(committed).commit();
+    Map::Batch failed(writer, Map::empty());
+    store.fail_creation(s::CreationOrdinal::of(1));
+    EXPECT_THROW(failed.set(Key::at(1), Value::null()), s::AllocationRefused);
+    store.publish(std::move(writer));
+    EXPECT_EQ(t::reason_of(&s::InvalidTransaction::fault, [&] { populated.prepared_root(); }),
+              s::TransactionFault::not_open);
+    EXPECT_EQ(t::reason_of(&r::InvalidBatchUse::fault, [&] { committed.prepared_root(); }),
+              r::BatchFault::already_committed);
+    EXPECT_EQ(t::reason_of(&r::InvalidBatchUse::fault, [&] { failed.prepared_root(); }),
+              r::BatchFault::failed_preparation);
 }
 
 TEST(LookAside, LargerBufferPreservesHistoryAndAllowsHashCollisions) {
@@ -237,10 +269,12 @@ TEST(LookAside, LargerBufferPreservesHistoryAndAllowsHashCollisions) {
 TEST(RadixBatch, PendingInsertRemoveAndReinsertPreservePresence) {
     using Base = r::RadixMap<S, Key, Value, r::Width16>;
     S store;
+    auto first = store.begin();
+    const auto payload = value(first, 7);
+    const auto original = Base::set(first, Base::empty(), Key::at(1), Value::null());
+    const auto old = store.publish(std::move(first));
     auto tx = store.begin();
-    const auto payload = value(tx, 7);
-    const auto empty = Base::empty();
-    Base::Batch batch(tx, empty);
+    Base::Batch batch(tx, original);
     batch.set(Key::at(4096), payload);
     EXPECT_TRUE(batch.contains(Key::at(4096)));
     EXPECT_EQ(batch.remove(Key::at(4096)), r::Removal::removed);
@@ -249,16 +283,28 @@ TEST(RadixBatch, PendingInsertRemoveAndReinsertPreservePresence) {
     EXPECT_THROW(batch.prepared_location(Key::at(4096)), r::InvalidBatchUse);
     batch.set(Key::at(4096), Value::null());
     batch.set(Key::at(1), payload);
-    EXPECT_FALSE(Base::find(tx, empty, Key::at(1)));
+    batch.set(Key::at(2), payload);
+    EXPECT_EQ(Base::find(tx, original, Key::at(1)), Value::null());
+    EXPECT_FALSE(Base::find(tx, original, Key::at(2)));
+    const auto type = r::detail::node_type;
+    const auto assignments = b::NumberAccess::raw(store.counts(type).assignments);
     const auto root = std::move(batch).commit();
-    const auto published = store.publish(std::move(tx));
-    EXPECT_EQ(Base::find(published, root, Key::at(4096)), Value::null());
-    EXPECT_EQ(Base::find(published, root, Key::at(1)), payload);
-    auto next = store.begin();
-    Base::Batch failed(next, root);
+    // Six branch links, three entries, and two bitmap words. Growing the root
+    // and then copying its old leaf both target the same branch link.
+    EXPECT_EQ(b::NumberAccess::raw(store.counts(type).assignments) - assignments, 11U);
+    EXPECT_EQ(Base::find(tx, root, Key::at(4096)), Value::null());
+    EXPECT_EQ(Base::find(tx, root, Key::at(1)), payload);
+    EXPECT_EQ(Base::find(tx, root, Key::at(2)), payload);
+
+    Base::Batch failed(tx, root);
+    failed.set(Key::at(1), Value::null());
+    EXPECT_EQ(failed.remove(Key::at(1)), r::Removal::removed);
     store.fail_creation(s::CreationOrdinal::of(1));
     EXPECT_THROW(failed.set(Key::at(std::uint64_t{1} << 48), payload), s::AllocationRefused);
     EXPECT_THROW(failed.contains(Key::at(1)), r::InvalidBatchUse);
     store.clear_failure();
+    EXPECT_EQ(Base::find(tx, root, Key::at(1)), payload);
+    const auto published = store.publish(std::move(tx));
     EXPECT_EQ(Base::find(published, root, Key::at(1)), payload);
+    EXPECT_EQ(Base::find(old, original, Key::at(1)), Value::null());
 }

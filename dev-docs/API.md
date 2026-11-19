@@ -12,10 +12,12 @@ Construction takes `(tx, root)`; call `set(key,value)` for each change, then
 `std::move(batch).commit()` to install without throwing and obtain the new root.
 Dropping a batch leaves old working and published roots unchanged, although
 unreachable fixed allocations may remain. Paths shared within a batch are
-prepared once. A failed or committed batch rejects further preparation and
-inspection with the named `InvalidBatchUse` reasons. Preparation and inspection
-check writer liveness before consulting the batch mirrors. No writer/root
-mutation or transaction closure may interleave preparation and commit.
+prepared once. The batch installs only the final prepared write for each
+branch link, leaf entry, and presence word. A failed or committed batch rejects
+further preparation and inspection with the named `InvalidBatchUse` reasons.
+Preparation and inspection check writer liveness before consulting the batch
+mirrors. No writer/root mutation or transaction closure may interleave
+preparation and commit.
 Commit is single-use, like Store field tokens.
 
 `prepared_root()` is for preparing the owner's publication fields, not for

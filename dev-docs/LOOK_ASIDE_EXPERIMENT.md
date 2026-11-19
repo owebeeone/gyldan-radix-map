@@ -30,10 +30,12 @@ A lookup checks the delta first and falls back to the base. Existing keys
 replace their delta entries. Inserting another key into a full delta stages
 consolidation through a radix batch, clears the delta, and adds the new entry.
 All consolidation and head-field writes remain prepared until batch commit.
-Multiple folds in one batch share the same preparation overlay. The base and
-head can therefore reuse own-transaction nodes without changing reachable
-state if later preparation fails. Reference values are loaded when folding,
-not eagerly for every edit. Published nodes are copied before mutation.
+Multiple folds in one batch share the same preparation overlay and commit at
+most one write per destination field. `prepared_root()` requires an open
+writer and a batch still in preparation. The base and head can reuse
+own-transaction nodes without changing reachable state if later preparation
+fails. Reference values are loaded when folding, not eagerly for every edit.
+Published nodes are copied before mutation.
 
 Committed snapshots retain their exact base and delta versions across folds. No shared
 mutable append frontier or process-local cache defines persisted visibility.
