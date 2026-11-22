@@ -421,41 +421,55 @@ class RadixMap {
 
     template <class View>
     static std::optional<Value> find(const View &view, const Root &root, Key key) {
-        static_cast<void>(view.number());
-        validate_root(root);
-        const auto index = index_of(key);
-        if (!holds(root.height_, index)) {
-            if (!root.is_unallocated()) {
-                if (root.height_.is_leaf()) {
-                    static_cast<void>(open<Leaf>(view, root.node_, root.height_));
-                } else {
-                    static_cast<void>(open<Branch>(view, root.node_, root.height_));
-                }
-            }
+        const auto *leaf = find_leaf(view, root, key);
+        if (leaf == nullptr) {
             return std::nullopt;
         }
-        NodeRef at = root.node_;
-        Level level = root.height_;
-        while (!level.is_leaf()) {
-            const auto *node = open<Branch>(view, at, level);
-            at = node->children[digit(level, index)].load(view);
-            if (at.is_null()) {
+        return read_leaf(view, *leaf, key);
+    }
+
+    // Finds like find(), but remembers the leaves it reached, so that later finds under the
+    // same leaf skip the descent and the node checks. Keys under one leaf share one path, so
+    // a path found absent is remembered as absent. A finger borrows physical nodes and skips
+    // the checks open() makes against the view: use one with a single view, and only while
+    // the root and every node reachable from it stay unchanged, such as for one Batch
+    // preparation, which changes no existing node until commit. A different root forgets
+    // everything remembered.
+    class Finger {
+        static constexpr std::size_t ways = 8;
+        static_assert(std::has_single_bit(ways));
+
+        struct Way {
+            std::uint64_t prefix = 0;
+            const Leaf *leaf = nullptr;
+            bool known = false;
+        };
+
+        Root root_{};
+        std::array<Way, ways> ways_{};
+
+      public:
+        template <class View>
+        std::optional<Value> find(const View &view, const Root &root, Key key) {
+            static_cast<void>(view.number());
+            if (!(root == root_)) {
+                root_ = root;
+                ways_ = {};
+            }
+            const auto prefix = index_of(key) >> digit_bits;
+            auto &way = ways_[static_cast<std::size_t>(prefix) & (ways - 1)];
+            if (!way.known || way.prefix != prefix) {
+                way.known = false;
+                way.leaf = find_leaf(view, root, key);
+                way.prefix = prefix;
+                way.known = true;
+            }
+            if (way.leaf == nullptr) {
                 return std::nullopt;
             }
-            level = level.below();
+            return read_leaf(view, *way.leaf, key);
         }
-        const auto *leaf = open<Leaf>(view, at, level);
-        const auto slot = digit(level, index);
-        if (!present(*leaf, slot)) {
-            return std::nullopt;
-        }
-        if constexpr (!std::same_as<store::Held<S, Value>, Value>) {
-            return store::read_held<S, Value>(view, leaf->entries[slot]);
-        } else {
-            return std::optional<Value>(std::in_place,
-                                        detail::PlainCopy<Value>{leaf->entries[slot]});
-        }
-    }
+    };
 
     template <class View, class Visit>
     static void for_each(const View &view, const Root &root, Visit &&visit) {
@@ -557,6 +571,49 @@ class RadixMap {
 
     static bool present(const Leaf &leaf, std::size_t slot) noexcept {
         return (leaf.present[slot / bitmap_bits].value() & bit(slot)) != 0;
+    }
+
+    // The leaf whose range holds key, or null when the path to it is absent. Every key under
+    // one leaf gets the same answer.
+    template <class View>
+    static const Leaf *find_leaf(const View &view, const Root &root, Key key) {
+        static_cast<void>(view.number());
+        validate_root(root);
+        const auto index = index_of(key);
+        if (!holds(root.height_, index)) {
+            if (!root.is_unallocated()) {
+                if (root.height_.is_leaf()) {
+                    static_cast<void>(open<Leaf>(view, root.node_, root.height_));
+                } else {
+                    static_cast<void>(open<Branch>(view, root.node_, root.height_));
+                }
+            }
+            return nullptr;
+        }
+        NodeRef at = root.node_;
+        Level level = root.height_;
+        while (!level.is_leaf()) {
+            const auto *node = open<Branch>(view, at, level);
+            at = node->children[digit(level, index)].load(view);
+            if (at.is_null()) {
+                return nullptr;
+            }
+            level = level.below();
+        }
+        return open<Leaf>(view, at, level);
+    }
+
+    template <class View>
+    static std::optional<Value> read_leaf(const View &view, const Leaf &leaf, Key key) {
+        const auto slot = digit(Level::leaf(), index_of(key));
+        if (!present(leaf, slot)) {
+            return std::nullopt;
+        }
+        if constexpr (!std::same_as<store::Held<S, Value>, Value>) {
+            return store::read_held<S, Value>(view, leaf.entries[slot]);
+        } else {
+            return std::optional<Value>(std::in_place, detail::PlainCopy<Value>{leaf.entries[slot]});
+        }
     }
 
     static void validate_root(const Root &root) {
