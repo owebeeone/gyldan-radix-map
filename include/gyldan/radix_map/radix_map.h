@@ -38,7 +38,8 @@ template <class S, class Value> struct EmptySlot {
     }
 };
 
-template <store::AllocationStore S, DenseKey Key, store::HeldValue<S> Value, class Width = Width64>
+template <store::AllocationStore S, DenseKey Key, store::HeldValue<S> Value,
+          class Width = DirectoryWidth>
 class RadixMap {
     template <class> friend struct testing::Inspect;
     using Representation = typename Key::representation;

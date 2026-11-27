@@ -138,12 +138,13 @@ TYPED_TEST(Roots, StoredZeroRootPublishReloadAndClone) {
     auto tx = store.begin();
     auto owner = OwnerRef::create(tx);
     EXPECT_TRUE(owner.ref.read(tx)->root.load(tx).is_unallocated());
-    auto root = Map::set(tx, Map::empty(), TestKey::at(64), payload(TestKey::at(64)));
+    const auto key = TestKey::at(gb::NumberAccess::raw(rm::NodeWidth::standard()));
+    auto root = Map::set(tx, Map::empty(), key, payload(key));
     owner.object.with_object([&](auto &object) { object.root.store(tx, root); });
     const auto view = store.publish(std::move(tx));
     const auto loaded = owner.ref.read(view)->root.load(view);
     EXPECT_EQ(loaded, root);
-    EXPECT_EQ(Map::find(view, loaded, TestKey::at(64)), payload(TestKey::at(64)));
+    EXPECT_EQ(Map::find(view, loaded, key), payload(key));
     auto writer = store.begin();
     auto copied = OwnerRef::copy(writer, *owner.ref.read(view));
     EXPECT_EQ(std::memcmp(copied.ref.read(writer), owner.ref.read(view), sizeof(Owner)), 0);
@@ -266,15 +267,17 @@ TEST(Cost, OneReadPerLevelSharingAndOncePerTransactionCopies) {
         root = TestMap::set(tx, root, TestKey::at(key), payload(TestKey::at(key)));
     }
     const auto before = store.publish(std::move(tx));
+    const auto height = gb::NumberAccess::raw(root.height());
     const auto reads = gb::NumberAccess::raw(store.counts(rm::detail::node_type).reads);
     EXPECT_TRUE(TestMap::find(before, root, TestKey::at(100)));
-    EXPECT_EQ(gb::NumberAccess::raw(store.counts(rm::detail::node_type).reads) - reads, 2U);
+    EXPECT_EQ(gb::NumberAccess::raw(store.counts(rm::detail::node_type).reads) - reads, height);
     const auto old_left = rm::testing::Inspect<TestMap>::path(before, root, TestKey::at(5));
     const auto old_right = rm::testing::Inspect<TestMap>::path(before, root, TestKey::at(100));
     auto writer = store.begin();
     const auto creations = gb::NumberAccess::raw(store.counts(rm::detail::node_type).creations);
     auto changed = TestMap::set(writer, root, TestKey::at(100), TestPayload{});
-    EXPECT_EQ(gb::NumberAccess::raw(store.counts(rm::detail::node_type).creations) - creations, 2U);
+    EXPECT_EQ(gb::NumberAccess::raw(store.counts(rm::detail::node_type).creations) - creations,
+              height);
     const auto after_first = store.counts(rm::detail::node_type).creations;
     auto again = TestMap::set(writer, changed, TestKey::at(101), TestPayload{});
     EXPECT_EQ(again, changed);
@@ -283,7 +286,7 @@ TEST(Cost, OneReadPerLevelSharingAndOncePerTransactionCopies) {
     const auto new_right = rm::testing::Inspect<TestMap>::path(writer, again, TestKey::at(100));
     EXPECT_NE(new_left[0], old_left[0]);
     EXPECT_EQ(new_left[1], old_left[1]);
-    EXPECT_NE(new_right[1], old_right[1]);
+    EXPECT_NE(new_right.back(), old_right.back());
     const auto counts = store.counts(rm::detail::node_type);
     auto absent = TestMap::remove(writer, again, TestKey::at(900));
     EXPECT_EQ(absent.root, again);
@@ -472,6 +475,7 @@ template <class Width> void check_width() {
 TEST(Widths, ExhaustiveNarrowKeysAndNamedLevelErrors) {
     check_width<rm::Width2>();
     check_width<rm::Width4>();
+    check_width<rm::Width8>();
     check_width<rm::Width64>();
     EXPECT_EQ(gt::reason_of(&rm::InvalidLevel::fault, [] { TestMap::Level::highest().above(); }),
               rm::LevelFault::above_highest);

@@ -87,18 +87,18 @@ TYPED_TEST_P(MapAgainstModel, HeightsAndRetainedSnapshots) {
     };
 
     std::vector<Snapshot> snapshots;
-    for (const auto key :
-         {std::uint64_t{0}, std::uint64_t{63}, std::uint64_t{64}, std::uint64_t{4095},
-          std::uint64_t{4096}, std::uint64_t{1} << 60, std::numeric_limits<std::uint64_t>::max()}) {
+    constexpr auto width = base::NumberAccess::raw(NodeWidth::standard());
+    for (const auto key : {std::uint64_t{0}, width - 1, width, width * width - 1, width * width,
+                           std::uint64_t{1} << 60, std::numeric_limits<std::uint64_t>::max()}) {
         auto tx = W::begin(*store);
         const auto value = ModelValue::of(ModelKey::at(key), tx.number());
         root = Map::set(tx, root, ModelKey::at(key), value);
         model[key] = value;
         auto expected = Map::Level::leaf();
-        std::uint64_t remaining = key >> 6;
+        auto remaining = key / width;
         while (remaining != 0) {
             expected = expected.above();
-            remaining >>= 6;
+            remaining /= width;
         }
         EXPECT_EQ(root.height(), expected);
         TestFixture::matches(tx, root, model);
