@@ -33,6 +33,28 @@ auto snapshot = store.publish(std::move(writer));
 // Map::find(snapshot, root, Slot::at(7))->value() == 42
 ```
 
+## Runtime node sizes
+
+`RuntimeRadixMap` uses a node size supplied by its owner. Sizes of two or more
+are supported within the store's allocation limit, including odd sizes. The
+owner passes the size from its working-copy metadata when it opens the root.
+
+```cpp
+#include <gyldan/radix_map/runtime_radix_map.h>
+
+using Radix = gyldan::radix_map::RuntimeRadixMap<S, Slot, Word>;
+const gyldan::radix_map::NodeOptions options{.node_size = 33};
+auto root = Radix::empty(options);
+// When reopening a persisted root:
+// auto root = stored_root.load(snapshot, options);
+```
+
+`Radix::allocation_size(options)` reports the maximum node payload for the
+selected key and value types. Each allocation records its width and validates
+it against the reopened root's options. Batches prepare all typed field
+assignments before installing them, and published nodes are copied before
+changes. See the [runtime API](dev-docs/API.md#runtime-node-sizes).
+
 ## Behavior
 
 Keep the returned root after every set/remove. A published root is immutable;

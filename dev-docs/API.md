@@ -149,3 +149,26 @@ class with both copy/move constructors deleted. The capability test is explicit
 and skipped there, rather than adding C++ preprocessor branches or weakening
 the common plain-value concept. The optional-value construction path works on
 the tested Clang/MSVC toolchains. See VALIDATION.md for actual runs and scope.
+## Runtime node sizes
+
+`<gyldan/radix_map/runtime_radix_map.h>` exports `NodeOptions` and
+`RuntimeRadixMap<S, Key, Value>`. Construct an empty map with
+`Map::empty(NodeOptions{.node_size = width})`. Reopen a persisted root with
+`stored_root.load(view, options)`. Node sizes start at two. Calculate the
+largest allocation with `Map::allocation_size(options)` before accepting a
+size for a specific store or segment.
+
+The runtime working-copy format stores five big-endian words in every node.
+They record kind, level, creation revision, node size, and entry size. A branch
+then holds exactly `node_size` stored child references. A leaf holds
+`ceil(node_size / 64)` presence words followed by exactly `node_size` stored
+entries. The root's loaded options determine the expected node size. A stored
+width or shape mismatch is damaged data.
+
+The map uses quotient and remainder in the chosen radix, including widths
+that are not powers of two. It stops multiplying its divisors at the key type's
+maximum and bounds the high digit during ordered traversal. Prepared batches
+share paths across operations and defer changes to existing owned nodes until
+commit. `read_at(view, location, options)` reads a retained leaf location with
+the same node size. For store owners exposing `tree_layout()`, the overloads
+without options use the owner's radix node size.
